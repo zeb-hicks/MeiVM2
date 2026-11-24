@@ -178,6 +178,12 @@ pub struct VMProc {
     pub bank_select: u16,
     #[serde(default)]
     pub protect: VMProtections,
+    #[serde(default)]
+    pub breakpoints: Vec<u16>,
+    #[serde(default)]
+    breakpoint_hit: Option<u16>,
+    #[serde(default)]
+    breakpoint_skip_once: bool,
 }
 
 fn serialize_vmproc_mem<S>(value: &[u16; MEM_PRIV_NV_SIZE], serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
@@ -258,7 +264,38 @@ impl VMProc {
             current_ins_addr: 0,
             current_ins: 0,
             protect: VMProtections::default(),
+            breakpoints: Vec::new(),
+            breakpoint_hit: None,
+            breakpoint_skip_once: false,
         }
+    }
+    pub fn set_breakpoint(&mut self, addr: u16) {
+        if !self.breakpoints.contains(&addr) {
+            self.breakpoints.push(addr);
+        }
+    }
+    pub fn remove_breakpoint(&mut self, addr: u16) -> bool {
+        let Some(index) = self
+            .breakpoints
+            .iter()
+            .position(|&breakpoint| breakpoint == addr)
+        else {
+            return false;
+        };
+        self.breakpoints.remove(index);
+        if self.breakpoint_hit == Some(addr) {
+            self.breakpoint_hit = None;
+            self.breakpoint_skip_once = false;
+        }
+        true
+    }
+    pub fn clear_breakpoints(&mut self) {
+        self.breakpoints.clear();
+        self.breakpoint_hit = None;
+        self.breakpoint_skip_once = false;
+    }
+    pub fn breakpoint_hit(&self) -> Option<u16> {
+        self.breakpoint_hit
     }
     fn reg_index_mut(&mut self, index: RegIndex) -> Option<&mut VMRegister> {
         match index {
@@ -463,6 +500,15 @@ impl VMProc {
             }
         }
         let addr = self.ins_ptr.x;
+        if self.breakpoint_skip_once {
+            self.breakpoint_skip_once = false;
+            self.breakpoint_hit = None;
+        } else if self.breakpoints.contains(&addr) {
+            self.breakpoint_hit = Some(addr);
+            return Err(VMError::Breakpoint);
+        } else {
+            self.breakpoint_hit = None;
+        }
         let is_priv_exec = is_priv_mem(addr);
         self.ins_ptr.inc_addr();
         let value = self.read_mem(vm, ctx, addr);
@@ -1272,6 +1318,10 @@ impl SimulationVM {
     pub fn user_run(&mut self, user: u64) {
         let user = self.make_user(user);
         let user_addr: *mut VMUser = Box::as_mut(user);
+        user.proc.breakpoint_skip_once = user.proc.breakpoint_hit == Some(user.proc.ins_ptr.x);
+        if user.proc.breakpoint_skip_once {
+            user.proc.breakpoint_hit = None;
+        }
         user.proc.is_running = true;
         if !self.processes.contains(&user_addr) {
             self.processes.push_back(user_addr);
@@ -1288,10 +1338,16 @@ impl SimulationVM {
     pub fn user_restart(&mut self, user: u64) {
         let user = self.make_user(user);
         user.proc.ins_ptr.x = 0x40;
+        user.proc.breakpoint_hit = None;
+        user.proc.breakpoint_skip_once = false;
     }
     pub fn agent_run(&mut self, user: u64) {
         let user = self.make_user(user);
         let user_addr: *mut VMUser = Box::as_mut(user);
+        user.agent.breakpoint_skip_once = user.agent.breakpoint_hit == Some(user.agent.ins_ptr.x);
+        if user.agent.breakpoint_skip_once {
+            user.agent.breakpoint_hit = None;
+        }
         user.agent.is_running = true;
         if !self.processes.contains(&user_addr) {
             self.processes.push_back(user_addr);
@@ -1308,6 +1364,8 @@ impl SimulationVM {
     pub fn agent_restart(&mut self, user: u64) {
         let user = self.make_user(user);
         user.agent.ins_ptr.x = 0x40;
+        user.agent.breakpoint_hit = None;
+        user.agent.breakpoint_skip_once = false;
     }
     pub fn user_new(&mut self, user: u64) -> &mut Box<VMUser> {
         self.make_user(user)
@@ -1464,11 +1522,13 @@ impl SimulationVM {
                     let still_running = if user_ref.proc.is_running {
                         match user_ref.proc.run(self, &mut user_ref.context) {
                             Ok(()) => true,
+                            Err(VMError::Breakpoint) => { user_ref.proc.is_running = false; false }
                             Err(_) => { user_ref.proc.is_running = false; false }
                         }
                     } else {false} | if user_ref.agent.is_running {
                         match user_ref.agent.run(self, &mut user_ref.context) {
                             Ok(()) => true,
+                            Err(VMError::Breakpoint) => { user_ref.agent.is_running = false; false }
                             Err(_) => { user_ref.agent.is_running = false; false }
                         }
                     } else {false};
@@ -1753,6 +1813,30 @@ mod tests {
         }
         vm
     }
+    #[test]
+    fn breakpoints_stop_before_instruction_and_resume_once() {
+        let mut vm = vm_setup(&[], &[0x00cc, 0x00cc, 0x0000]);
+        let proc = &mut vm.user_new(0).proc;
+        proc.set_breakpoint(0x41);
+        proc.set_breakpoint(0x42);
+
+        vm.user_run(0);
+        vm.tick(2);
+        let proc = &vm.users[&0].proc;
+        assert!(!proc.is_running);
+        assert_eq!(proc.breakpoint_hit(), Some(0x41));
+        assert_eq!(proc.ins_ptr.x, 0x41);
+        assert_eq!(proc.current_ins_addr, 0x40);
+
+        vm.user_run(0);
+        vm.tick(2);
+        let proc = &vm.users[&0].proc;
+        assert!(!proc.is_running);
+        assert_eq!(proc.breakpoint_hit(), Some(0x42));
+        assert_eq!(proc.ins_ptr.x, 0x42);
+        assert_eq!(proc.current_ins_addr, 0x41);
+    }
+
     #[test]
     fn ins_wselect() {
         let to_write = &[
@@ -2236,6 +2320,9 @@ mod tests {
                 current_ins: 0,
                 current_ins_addr: 0,
                 except_addr: 0x80,
+                breakpoints: vec![0x40, 0x50],
+                breakpoint_hit: None,
+                breakpoint_skip_once: false,
                 protect: VMProtections {
                     c_load: true,
                     bank: true,
@@ -2262,6 +2349,9 @@ mod tests {
                 except_addr: 0x90,
                 current_ins: 0,
                 current_ins_addr: 0,
+                breakpoints: Vec::new(),
+                breakpoint_hit: None,
+                breakpoint_skip_once: false,
                 protect: VMProtections {
                     c_load: true,
                     bank: true,

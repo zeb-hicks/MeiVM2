@@ -326,6 +326,13 @@ i.e. "!vm halt write 1234! code 1234! restart run"
 "!vm code" starts at address 040, and thus write to the private RAM
 The write commands can not write to shared memory, only running threads may do so.
 
+//// Breakpoints (library API)
+Breakpoints are set on an individual VMProc using set_breakpoint(address).
+The VM stops that thread before executing the instruction at the address;
+breakpoint_hit() reports the stopped address. Calling user_run or agent_run
+again resumes through that breakpoint once, and later breakpoints still stop
+normally. Use remove_breakpoint(address) or clear_breakpoints() to remove them.
+
 //// Runic Encoding of values is supported:
 ᚺ => 0x0, ᚾ => 0x1, ᛁ => 0x2, ᛃ => 0x3,
 ᛈ => 0x4, ᛇ => 0x5, ᛉ => 0x6, ᛊ => 0x7,
