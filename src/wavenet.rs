@@ -4,11 +4,17 @@ use std::net::SocketAddr;
 use std::collections::HashMap;
 use futures_util::{ StreamExt, SinkExt };
 use std::sync::Arc;
+use std::fmt::Write as _;
+use std::io::Write as _;
 use tokio::net::{
     TcpListener,
     TcpStream
 };
-use rand::random;
+use rand::{
+    random,
+    RngCore,
+    Rng,
+};
 use serde_json::Value as JSValue;
 use tokio::{
     fs,
@@ -20,11 +26,23 @@ use tokio::{
     },
     time::{ self, Duration, timeout }
 };
+use std::time::SystemTime;
+use base64::{
+    Engine as _,
+    engine::general_purpose::URL_SAFE_NO_PAD,
+};
 use tokio_tungstenite::{
     WebSocketStream,
     tungstenite::protocol::Message as WSMessage,
 };
-use meivm2::{SimulationVM, vm_write, write_persist, read_persist};
+use meivm2::{
+    SimulationVM,
+    VMAccessPriv,
+    read_persist,
+    vectormath::Point2,
+    vm_write,
+    write_persist,
+};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -79,27 +97,29 @@ async fn sim_parse_chat(
     let command = split.next()?;
     if !command.starts_with("!vm") { None? }
     while let Some(command) = split.next() {
-        user_params.take().map(|(user_login, user_name, user_color)|
-            sim_vm.user_new_with_update(user_id, user_name, user_login, user_color));
+        if let Some((user_login, user_name, user_color))
+            = user_params.take() {
+            sim_vm.user_new_with_update(user_id, user_name, user_login, user_color);
+        }
         match command {
             "run"| "go" | "start" | "begin"
                 | "commence" | "launch" | "execute" => {
                 sim_vm.user_run(user_id);
             }
             "write" => {
-                let vmproc = &mut sim_vm.make_user(user_id).proc;
-                vm_write(&mut split, vmproc.as_mut(), 0);
+                let user = sim_vm.make_user(user_id);
+                vm_write(&mut split, user.as_mut(), 0, 0);
             }
             "code" => {
-                let vmproc = &mut sim_vm.make_user(user_id).proc;
-                vm_write(&mut split, vmproc.as_mut(), 0x40);
+                let user = sim_vm.make_user(user_id);
+                vm_write(&mut split, user.as_mut(), 0, 0x40);
             }
             "stop" | "halt" | "crash" | "lunch" => {
                 sim_vm.user_halt(user_id);
             }
             "ident" => {
                 let vmuser = sim_vm.user_new(user_id);
-                vmuser.context.ident_time = 10000;
+                vmuser.ident_time = 10000;
             }
             "reset" | "clear" => {
                 sim_vm.user_reset(user_id);
@@ -112,15 +132,15 @@ async fn sim_parse_chat(
                 let vmuser = sim_vm.make_user(user_id);
                 let param = split.next()?;
                 if let Some(color) = settings.parse_color_string(param) {
-                    vmuser.context.user_color_loaded = true;
-                    vmuser.context.ship.set_color(color);
+                    vmuser.user_color_loaded = true;
+                    vmuser.ship.set_color(color);
                 }
             }
             "dump" => { sim_vm.user_dump(user_id); }
             "summon" => {
                 let vmuser = sim_vm.user_new(user_id);
-                vmuser.context.user_color_loaded = true;
-                vmuser.context.ship.set_color(user_color);
+                vmuser.user_color_loaded = true;
+                vmuser.ship.set_color(user_color);
             }
             "auth" | "login" | "logon" => {
                 let id = (split.next()?, split.next()?, split.next()?, split.next()?);
@@ -234,11 +254,11 @@ async fn on_wsmessage(ws: &mut WebSocketStream<tokio_tungstenite::MaybeTlsStream
         {
             Ok(message) => message,
             Err(_) => {
-                if let Some(_) = &wait_pong {
+                if wait_pong.is_some() {
                     eprintln!("connection timeout error");
                     Err(SimError::Timeout)?
                 }
-                if let Err(_) = ws.send(WSMessage::Ping(vec![b'h', b'i', b' ', 0])).await {
+                if ws.send(WSMessage::Ping(vec![b'h', b'i', b' ', 0])).await.is_err() {
                     eprintln!("connection ping send error");
                     Err(SimError::SendError)?
                 }
@@ -248,11 +268,11 @@ async fn on_wsmessage(ws: &mut WebSocketStream<tokio_tungstenite::MaybeTlsStream
         };
         break Ok(match message {
             Some(Ok(WSMessage::Text(s))) => {
-                if s.len() == 0 { continue }
+                if s.is_empty() { continue }
                 WSData::Text(s)
             }
             Some(Ok(WSMessage::Binary(msg))) => {
-                if msg.len() == 0 { continue }
+                if msg.is_empty() { continue }
                 WSData::Binary(msg)
             }
             Some(Ok(WSMessage::Ping(msg))) => {
@@ -282,19 +302,32 @@ async fn on_wsmessage(ws: &mut WebSocketStream<tokio_tungstenite::MaybeTlsStream
 
 #[derive(Debug)]
 enum ExtCommand {
-    LoadString(String),
-    ThreadRun,
-    ThreadRestart,
-    ThreadHalt,
-    ThreadClear,
-    ThreadGetState,
+    LoadString(u8, String),
+    Ident,
+    ThreadStateUpdates(Option<u8>),
+    ThreadRead(u8, u16, u16),
+    ThreadRun(u8),
+    ThreadRestart(u8),
+    ThreadHalt(u8),
+    ThreadClear(u8),
+    ThreadGetState(u8),
 }
 struct ExtMessage {
     user: u64,
     cmd: ExtCommand,
 }
-type ExtClientNew = (mpsc::Sender<ClientData>, oneshot::Sender<u64>, oneshot::Sender<(String, mpsc::Sender<ExtMessage>)>);
+struct ExtClientWelcome {
+    user_id: u64,
+    token: String,
+    reply_chan: mpsc::Sender<ExtMessage>
+}
+enum ExtClientNew {
+    Auth(mpsc::Sender<ClientData>, oneshot::Sender<ExtClientWelcome>, oneshot::Sender<String>),
+    Token(mpsc::Sender<ClientData>, oneshot::Sender<ExtClientWelcome>, String),
+}
 struct ExtClient {
+    token: String,
+    frame_updates: Option<u8>,
     to_socket: mpsc::Sender<ClientData>,
 }
 enum WSData {
@@ -305,9 +338,13 @@ enum WSData {
 #[derive(Clone)]
 enum ClientData {
     Binary(Arc<Vec<u8>>),
-    Text(Arc<String>),
+    Text(Arc<str>),
 }
 type ClientSend = mpsc::Sender<ClientData>;
+enum ClientChannelMessage {
+    NewClient(ClientSend),
+    JsonMessage(JSValue),
+}
 
 async fn command_socket_task(mut command_rx: mpsc::Receiver<WSData>, command_tx: mpsc::Sender<JSValue>) {
     let mut error_was_display = false;
@@ -322,7 +359,7 @@ async fn command_socket_task(mut command_rx: mpsc::Receiver<WSData>, command_tx:
                 continue;
             }
         };
-        if let Err(_) = stream.send(WSMessage::text("command vm")).await {
+        if stream.send(WSMessage::text("command vm")).await.is_err() {
             continue;
         };
         error_was_display = false;
@@ -341,7 +378,7 @@ async fn command_socket_task(mut command_rx: mpsc::Receiver<WSData>, command_tx:
             };
             if let WSData::Text(cmd) = msg {
                 match serde_json::from_str::<JSValue>(&cmd) {
-                    Ok(v) => command_tx.send(v).await.ok().expect("command to simulation"),
+                    Ok(v) => command_tx.send(v).await.expect("command to simulation"),
                     Err(_) => break,
                 }
             }
@@ -351,33 +388,39 @@ async fn command_socket_task(mut command_rx: mpsc::Receiver<WSData>, command_tx:
 }
 
 async fn simulation(settings: &'static ServerState,
-    mut sim_rx: mpsc::Receiver<ClientSend>,
+    mut sim_rx: mpsc::Receiver<ClientChannelMessage>,
     mut sim_ext_rx: mpsc::Receiver<ExtClientNew>,
     ) {
     let mut interval = time::interval(time::Duration::from_millis(18));
     let mut cull_interval = time::interval(time::Duration::from_millis(1000));
     let mut clients: Vec<ClientSend> = vec![];
-    let mut ext_clients: Vec<(String, mpsc::Sender<ClientData>, oneshot::Sender<u64>)> = vec![];
+    let mut ext_clients: Vec<(String, mpsc::Sender<ClientData>, oneshot::Sender<ExtClientWelcome>)> = vec![];
     let mut ext_users: HashMap<u64, ExtClient> = HashMap::with_capacity(128);
+    let mut ext_sessions: HashMap<String, (u64, SystemTime)> = HashMap::with_capacity(128);
     let (ext_tx, mut ext_rx) = mpsc::channel(256);
     let (cmd_rep_tx, cmd_rep_rx) = mpsc::channel(16);
     let (cmd_tx, mut cmd_rx) = mpsc::channel(16);
-    let mut sim_vm = fs::read("wave.state").await.ok()
-        .and_then(|state| read_persist(&state).ok()).unwrap_or_else(|| SimulationVM::new());
+    let mut sim_vm =
+        fs::read("wave.state").await.ok()
+        .and_then(|state| read_persist(&state).expect("invalid wave state")).unwrap_or_else(SimulationVM::new);
     tokio::spawn(command_socket_task(cmd_rep_rx, cmd_tx));
+    let mut persist_interval = time::interval(time::Duration::from_secs(60));
     enum SimulationSelect {
         None,
         Cull,
         Tick,
+        Persist,
         ExtMessage(ExtMessage),
         Command(JSValue),
+        FrontCommand(JSValue),
+        ExtNew(ExtClientNew),
     }
     let mut should_run = settings.should_run_rx.clone();
     loop {
         match tokio::select! { biased;
             r = should_run.changed() => {
                 if r.is_ok() { continue }
-                if let Some(state) = write_persist(sim_vm.as_ref()).ok() {
+                if let Ok(state) = write_persist(sim_vm.as_ref()) {
                     if let Err(e) = fs::write("wave.state", &state).await {
                         eprintln!("shutdown: saving vm state failed: {e}");
                     } else {
@@ -389,41 +432,37 @@ async fn simulation(settings: &'static ServerState,
                 return
             }
             resp = sim_rx.recv() => match resp {
-                Some(client) => {
+                Some(ClientChannelMessage::NewClient(client)) => {
                     clients.push(client);
                     eprintln!("new client");
                     sim_vm.memory_invalidate();
                     SimulationSelect::None
                 }
+                Some(ClientChannelMessage::JsonMessage(message)) => {
+                    SimulationSelect::FrontCommand(message)
+                }
                 None => { eprintln!("simulation is ending, clients channel closed"); return }
             },
             _ = cull_interval.tick() => SimulationSelect::Cull,
             _ = interval.tick() => SimulationSelect::Tick,
+            _ = persist_interval.tick() => SimulationSelect::Persist,
             resp = cmd_rx.recv() => match resp {
                 Some(cmd) => SimulationSelect::Command(cmd),
                 None => { eprintln!("command task ended, simulation abort"); return }
             },
             resp = ext_rx.recv() => match resp {
                 Some(msg) => SimulationSelect::ExtMessage(msg),
-                None => { eprintln!("simulation task is ending, ext command channel is closed"); return }
+                None => {
+                    eprintln!("simulation task is ending, ext command channel is closed");
+                    return
+                }
             },
             resp = sim_ext_rx.recv() => match resp {
-                None => { eprintln!("simulation is ending, ext clients channel closed"); return }
-                Some((data_tx, auth_tx, ack_tx)) => {
-                    let auth_id: u32 = random();
-                    let id_0 = (auth_id & 0x3f) as usize;
-                    let id_1 = ((auth_id >> 6) & 0x3f) as usize;
-                    let id_2 = ((auth_id >> 12) & 0x3f) as usize;
-                    let id_3 = ((auth_id >> 18) & 0x3f) as usize;
-                    let auth_token = format!("{} {} {} {}",
-                        RANDOM_WORDS[id_0], RANDOM_WORDS[id_1],
-                        RANDOM_WORDS[id_2], RANDOM_WORDS[id_3]);
-                    if ack_tx.send((auth_token.clone(), ext_tx.clone())).is_err() {
-                        continue // this should drop the connection
-                    }
-                    ext_clients.push((auth_token, data_tx, auth_tx));
-                    SimulationSelect::None
+                None => {
+                    eprintln!("simulation is ending, ext clients channel closed");
+                    return
                 }
+                Some(r) => SimulationSelect::ExtNew(r)
             },
         } { 
             SimulationSelect::None => {}
@@ -445,7 +484,8 @@ async fn simulation(settings: &'static ServerState,
                 }
             }
             SimulationSelect::Tick => {
-                let msg = sim_vm.tick(42);
+                sim_vm.tick(168);
+                let msg = sim_vm.delta_encode();
                 let mut client_index = 0;
                 while client_index < clients.len() {
                     let client = &clients[client_index];
@@ -460,9 +500,240 @@ async fn simulation(settings: &'static ServerState,
                     }
                     client_index += 1;
                 }
+                sim_vm.users_apply(|user, id| {
+                    let Some(ext_client) = ext_users.get(&id)
+                        else { return };
+                    let Some(core_id) = ext_client.frame_updates
+                        else { return };
+                    let mut state = Vec::with_capacity(320);
+                    let vm_core = match core_id {
+                        0 => user.proc.as_ref(),
+                        1 => user.agent.as_ref(),
+                        _ => return
+                    };
+                    state.extend_from_slice(&[10, core_id,
+                        if vm_core.is_running {b'R'} else {b'H'}
+                    ]);
+                    let mut write_reg = |r: &meivm2::register::VMRegister| {
+                        state.reserve(8);
+                        state.extend_from_slice(&r.x.to_le_bytes());
+                        state.extend_from_slice(&r.y.to_le_bytes());
+                        state.extend_from_slice(&r.z.to_le_bytes());
+                        state.extend_from_slice(&r.w.to_le_bytes());
+                    };
+                    vm_core.reg.iter().for_each(&mut write_reg);
+                    write_reg(&vm_core.ins_ptr);
+                    write_reg(&vm_core.save_ri);
+                    write_reg(&vm_core.save_except);
+                    state.extend_from_slice(&vm_core.sleep_for.to_le_bytes());
+                    let mut write_ule = |v: u16| { state.extend_from_slice(&v.to_le_bytes()) };
+                    write_ule(vm_core.bank1_select);
+                    for elem in vm_core.mod_selects {
+                        write_ule(elem);
+                    }
+                    write_ule(user.ship.flight.current_vel_x);
+                    write_ule(user.ship.flight.current_vel_y);
+                    write_ule(user.ship.flight.current_compass);
+                    write_ule(user.ship.flight.color);
+                    match ext_client.to_socket.try_send(ClientData::Binary(state.into())) {
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            let Some(session) = ext_users.get_mut(&id) else {
+                                return
+                            };
+                            session.frame_updates = None;
+                        }
+                        _ => {}
+                    }
+                });
+            }
+            SimulationSelect::Persist => {
+                if let Ok(state) = write_persist(sim_vm.as_ref()) {
+                    if let Err(e) = fs::write("wave.state", &state).await {
+                        eprintln!("saving vm state failed: {e}");
+                    } else {
+                        eprintln!("vm state saved");
+                    }
+                } else {
+                    eprintln!("serialize vm state failed");
+                }
+            }
+            SimulationSelect::ExtNew(ExtClientNew::Auth(data_tx, auth_tx, ack_tx)) => {
+                let auth_id: u32 = random();
+                let id_0 = (auth_id & 0x3f) as usize;
+                let id_1 = ((auth_id >> 6) & 0x3f) as usize;
+                let id_2 = ((auth_id >> 12) & 0x3f) as usize;
+                let id_3 = ((auth_id >> 18) & 0x3f) as usize;
+                let auth_token = format!("{} {} {} {}",
+                    RANDOM_WORDS[id_0], RANDOM_WORDS[id_1],
+                    RANDOM_WORDS[id_2], RANDOM_WORDS[id_3]);
+                if ack_tx.send(auth_token.clone()).is_err() {
+                    continue // this should drop the connection
+                }
+                ext_clients.push((auth_token, data_tx, auth_tx));
+            }
+            SimulationSelect::ExtNew(ExtClientNew::Token(client_tx, auth_tx, token)) => {
+                let Some((user_id, expire_time)) = ext_sessions.get_mut(&token) else { continue };
+                if expire_time.elapsed().is_ok() {
+                    ext_sessions.remove(&token);
+                    eprintln!("token expired: {token}");
+                    continue;
+                }
+                if auth_tx.send(ExtClientWelcome{
+                    user_id: *user_id,
+                    token: token.clone(),
+                    reply_chan: ext_tx.clone()
+                }).is_err() {
+                    continue;
+                }
+                *expire_time = SystemTime::now() + Duration::from_secs(3600 * 32);
+                ext_users.insert(*user_id, ExtClient{token, frame_updates: None, to_socket: client_tx});
             }
             SimulationSelect::ExtMessage(ExtMessage { user, cmd }) => {
-                eprintln!("sim ext command channel recv message {user}, {cmd:?}")
+                eprintln!("sim ext command channel recv message {user}, {cmd:?}");
+                let Some(session) = ext_users.get(&user) else {
+                    continue
+                };
+                let Some(user_vm) = sim_vm.find_user(user) else {
+                    continue
+                };
+                match cmd {
+                    ExtCommand::ThreadGetState(core_id) => {
+                        let mut state = Vec::with_capacity(320);
+                        let vm_core = if core_id == 0 {
+                            user_vm.proc.as_ref()
+                        } else if core_id == 1 {
+                            user_vm.agent.as_ref()
+                        } else { continue };
+                        state.extend_from_slice(&[8, core_id,
+                            if vm_core.is_running {b'R'} else {b'H'}
+                        ]);
+                        let mut write_reg = |r: &meivm2::register::VMRegister| {
+                            state.reserve(8);
+                            state.extend_from_slice(&r.x.to_le_bytes());
+                            state.extend_from_slice(&r.y.to_le_bytes());
+                            state.extend_from_slice(&r.z.to_le_bytes());
+                            state.extend_from_slice(&r.w.to_le_bytes());
+                        };
+                        vm_core.cval.iter().for_each(&mut write_reg);
+                        vm_core.reg.iter().for_each(&mut write_reg);
+                        write_reg(&vm_core.ins_ptr);
+                        write_reg(&vm_core.save_ri);
+                        write_reg(&vm_core.save_except);
+                        state.extend_from_slice(&vm_core.sleep_for.to_le_bytes());
+                        let mut write_ule = |v: u16| { state.extend_from_slice(&v.to_le_bytes()) };
+                        write_ule(vm_core.bank1_select);
+                        for elem in vm_core.mod_selects {
+                            write_ule(elem);
+                        }
+                        write_ule(user_vm.ship.flight.current_vel_x);
+                        write_ule(user_vm.ship.flight.current_vel_y);
+                        write_ule(user_vm.ship.flight.current_compass);
+                        write_ule(user_vm.ship.flight.color);
+                        session.to_socket.try_send(ClientData::Binary(state.into())).ok();
+                    }
+                    ExtCommand::ThreadRead(core_id, addr, count) => {
+                        let mut state = Vec::with_capacity(2 + 192 * 2);
+                        let vm_core = if core_id == 0 {
+                            user_vm.proc.as_ref()
+                        } else if core_id == 1 {
+                            user_vm.agent.as_ref()
+                        } else { continue };
+                        state.extend_from_slice(&[9, core_id]);
+                        state.reserve(2 * (count as usize));
+                        let mut write_ule = |v: u16| { state.extend_from_slice(&v.to_le_bytes()); };
+                        for offset in 0..count {
+                            let addr = addr.wrapping_add(offset);
+                            write_ule(if addr >= meivm2::MEM_SHARED_START {
+                                sim_vm.read_shared(addr)
+                            } else {
+                                user_vm.read_priv(core_id, addr)
+                            });
+                        }
+                        session.to_socket.try_send(ClientData::Binary(state.into())).ok();
+                    }
+                    ExtCommand::ThreadStateUpdates(requested) => {
+                        let Some(session) = ext_users.get_mut(&user) else {
+                            continue
+                        };
+                        session.frame_updates = requested;
+                        session.to_socket.try_send(ClientData::Text("ACK".into())).ok();
+                    }
+                    ExtCommand::Ident => {
+                        let Some(user_vm) = sim_vm.find_user_mut(user) else {
+                            continue
+                        };
+                        user_vm.ident_time = 10000;
+                    }
+                    ExtCommand::LoadString(core_id, s) => {
+                        let mut tokens = s.split_whitespace();
+                        tokens.next();
+                        tokens.next();
+                        let Some(user_vm) = sim_vm.find_user_mut(user) else {
+                            continue
+                        };
+                        vm_write(&mut tokens, user_vm, core_id, 0);
+                    }
+                    ExtCommand::ThreadRun(core_id) => {
+                        if core_id == 0 {
+                            sim_vm.user_run(user);
+                        } else if core_id == 1 {
+                            sim_vm.agent_run(user);
+                        }
+                    }
+                    ExtCommand::ThreadRestart(core_id) => {
+                        if core_id == 0 {
+                            sim_vm.user_restart(user);
+                        } else if core_id == 1 {
+                            sim_vm.agent_restart(user);
+                        }
+                    }
+                    ExtCommand::ThreadHalt(core_id) => {
+                        if core_id == 0 {
+                            sim_vm.user_halt(user);
+                        } else if core_id == 1 {
+                            sim_vm.agent_halt(user);
+                        }
+                    }
+                    ExtCommand::ThreadClear(core_id) => {
+                        if core_id == 0 {
+                            sim_vm.user_reset(user);
+                        } else if core_id == 1 {
+                            sim_vm.agent_reset(user);
+                        }
+                    }
+                }
+            }
+            SimulationSelect::FrontCommand(message) => {
+                let JSValue::Array(v) = message else { continue };
+                let mut args = v.into_iter();
+                fn get_me_the_next_i64_please(args: &mut std::vec::IntoIter<JSValue>) -> Option<i64> {
+                    let JSValue::Number(value) = args.next()? else { return None };
+                    value.as_i64()
+                }
+                let Some(command_code) = get_me_the_next_i64_please(&mut args) else { continue };
+                match command_code {
+                    1 => {
+                        let Some(eid) = get_me_the_next_i64_please(&mut args) else { continue };
+                        let Some(x) = get_me_the_next_i64_please(&mut args) else { continue };
+                        let Some(y) = get_me_the_next_i64_please(&mut args) else { continue };
+                        let Some(user) = sim_vm.find_user_eid(eid as u32) else { continue };
+                        user.ship.phy.pos = Point2::new(x as f32, y as f32);
+                    }
+                    2 => {
+                        let Some(eid) = get_me_the_next_i64_please(&mut args) else { continue };
+                        let Some(x) = get_me_the_next_i64_please(&mut args) else { continue };
+                        let Some(y) = get_me_the_next_i64_please(&mut args) else { continue };
+                        let Some(user) = sim_vm.find_user_eid(eid as u32) else { continue };
+                        user.ship.phy.vel = Point2::new(x as f32, y as f32);
+                    }
+                    3 => {
+                        let Some(eid) = get_me_the_next_i64_please(&mut args) else { continue };
+                        let Some(user) = sim_vm.find_user_eid(eid as u32) else { continue };
+                        let Some(flags) = get_me_the_next_i64_please(&mut args) else { continue };
+                        user.requested_fields = flags as u32;
+                    }
+                    _ => {}
+                }
             }
             SimulationSelect::Command(message) => {
                 let JSValue::Object(mut outer) = message else { continue };
@@ -472,22 +743,79 @@ async fn simulation(settings: &'static ServerState,
                 let mut args = v.into_iter();
                 let Some(JSValue::String(s)) = args.next() else { continue };
                 match s.as_str() {
+                    "clearshm" => { sim_vm.sys_clear_shared(); }
+                    "clearcol" => {
+                        let Some(JSValue::String(u)) = args.next() else { continue };
+                        let Ok(col) = u.parse::<usize>() else { continue };
+                        sim_vm.sys_clear_col(col);
+                    }
                     "resetall" => { sim_vm.sys_halt_all(); }
                     "reload" => {
-                        if let Some(state) = fs::read("wave.state").await.ok() {
-                            if let Some(vm) = read_persist(&state).ok() {
+                        if let Ok(state) = fs::read("wave.state").await {
+                            if let Ok(vm) = read_persist(&state) {
                                 eprintln!("loaded vm state from file");
                                 *sim_vm.as_mut() = vm;
                             }
                         }
                     }
+                    "veldiv" => {
+                        sim_vm.velocities_mul(0.5);
+                    }
+                    "spindiv" => {
+                        sim_vm.ships_apply(|ship, _| {
+                            ship.phy.spin *= 0.5;
+                        });
+                    }
+                    "spinno" => {
+                        sim_vm.ships_apply(|ship, _| {
+                            ship.phy.spin = 0.0;
+                        });
+                    }
+                    "scatterspin" => {
+                        let mut rng = rand::thread_rng();
+                        sim_vm.ships_apply(|ship, _| {
+                            ship.phy.spin = rng.gen_range(-5.0..5.0);
+                            ship.phy.heading = rng.gen_range(0.0..1.0);
+                        });
+                    }
+                    "scattervel" => {
+                        let mut rng = rand::thread_rng();
+                        sim_vm.ships_apply(|ship, _| {
+                            let (dir_s, dir_c) = rng.gen_range(0.0..core::f32::consts::TAU).sin_cos();
+                            let speed: f32 = rng.gen_range(10.0..100.0);
+                            ship.phy.vel = Point2::new(dir_c, dir_s) * speed;
+                        });
+                    }
+                    "scatterpos" => {
+                        let mut rng = rand::thread_rng();
+                        sim_vm.ships_apply(|ship, _| {
+                            ship.phy.pos = Point2::new(
+                                rng.gen_range(0.0..1920.0),
+                                rng.gen_range(0.0..1080.0));
+                        });
+                    }
+                    "scatterall" => {
+                        let mut rng = rand::thread_rng();
+                        sim_vm.ships_apply(|ship, _| {
+                            ship.phy.pos = Point2::new(
+                                rng.gen_range(0.0..1920.0),
+                                rng.gen_range(0.0..256.0));
+                            let (dir_s, dir_c) = rng.gen_range(0.0..core::f32::consts::TAU).sin_cos();
+                            let speed: f32 = rng.gen_range(10.0..100.0);
+                            ship.phy.vel = Point2::new(dir_c, dir_s) * speed;
+                            ship.phy.spin = rng.gen_range(-5.0..5.0);
+                            ship.phy.heading = rng.gen_range(0.0..1.0);
+                        });
+                    }
                     "save" => {
-                        if let Some(state) = write_persist(sim_vm.as_ref()).ok() {
+                        if let Ok(state) = write_persist(sim_vm.as_ref()) {
                             if let Err(e) = fs::write("wave.state", &state).await {
                                 eprintln!("saving vm state failed: {e}");
-                            } else {
-                                eprintln!("vm state saved");
                             }
+                            if let Err(e) = fs::write("wave.state.backup", &state).await {
+                                eprintln!("saving vm state failed: {e}");
+                            }
+                            eprintln!("vm state saved");
                         } else {
                             eprintln!("serialize vm state failed");
                         }
@@ -509,8 +837,18 @@ async fn simulation(settings: &'static ServerState,
                             for (index, (id, _, _)) in ext_clients.iter().enumerate() {
                                 if auth == *id {
                                     let (_, client_tx, auth_tx) = ext_clients.swap_remove(index);
-                                    if auth_tx.send(user_id).is_err() { break }
-                                    ext_users.insert(user_id, ExtClient{to_socket: client_tx});
+                                    let mut token_val = [0u8; 32];
+                                    rand::thread_rng().fill_bytes(&mut token_val);
+                                    let token = URL_SAFE_NO_PAD.encode(&token_val);
+                                    if auth_tx.send(ExtClientWelcome{
+                                        user_id,
+                                        token: token.clone(),
+                                        reply_chan: ext_tx.clone()
+                                    }).is_err() { break }
+                                    ext_sessions.insert(token.clone(), (user_id, SystemTime::now() + Duration::from_secs(3600 * 32)));
+                                    ext_users.insert(user_id, ExtClient{
+                                        token, frame_updates: None, to_socket: client_tx,
+                                    });
                                     break
                                 }
                             }
@@ -548,7 +886,7 @@ async fn ws_listener_task(settings: &'static ServerState) -> Result<(), SimError
 async fn ext_handler(
     settings: &'static ServerState,
     stream: TcpStream, addr: SocketAddr
-) -> () {
+) {
     println!("Ext connection from {}", addr);
     let res: Result<(), SimError> = 'WSErr: {
         if let Err(e) = stream.set_nodelay(true) {
@@ -561,47 +899,90 @@ async fn ext_handler(
                 Err(e) => break 'WSErr Err(e.into()),
             };
         let (chan_tx, mut chan_rx) = mpsc::channel::<ClientData>(16);
-        let (ack_tx, ack_rx) = oneshot::channel();
-        let (auth_tx, mut auth_rx) = oneshot::channel();
-        if let Err(_) =
-            settings.simulation_ext_client_tx.send((chan_tx, auth_tx, ack_tx)).await {
-            break 'WSErr Err(SimError::SendError)
+        enum AuthKind {
+            Challenge,
+            Token(ExtClientWelcome),
         }
-        let (auth_token, reply_chan) = match ack_rx.await {
-            Ok(v) => v, Err(_) => break 'WSErr Err(SimError::CloseError)
-        };
-        let auth_id = loop {
+        let auth_kind = loop {
             let msg = tokio::select! { biased;
-                res = &mut auth_rx => {
-                    match res {
-                        Ok(v) => break v,
-                        Err(_) => break 'WSErr Err(SimError::CloseError)
-                    }
-                }
                 ws = on_wsmessage(&mut stream) => {
                     match ws {
-                        Ok(msg) => Some(msg),
-                        Err(_) => break 'WSErr Err(SimError::CloseError)
+                        Ok(msg) => msg,
+                        Err(_) => break 'WSErr Err(SimError::CloseError),
                     }
                 }
             };
             match msg {
-                None => {}
-                Some(WSData::Binary(_)) => {}
-                Some(WSData::Text(s)) => {
+                WSData::Binary(_) => {}
+                WSData::Text(s) => {
                     let mut tokens = s.split_whitespace();
-                    match tokens.next() {
-                        Some("auth") => {
-                            if let Err(e) = stream.send(WSMessage::Text(auth_token.clone())).await {
+                    let Some(cmd) = tokens.next() else { continue };
+                    match cmd {
+                        "auth" => break AuthKind::Challenge,
+                        "token" => {
+                            let Some(token) = tokens.next() else { continue };
+                            let token = String::from(token);
+                            let (auth_tx, mut auth_rx) = oneshot::channel();
+                            if settings.simulation_ext_client_tx.send(ExtClientNew::Token(chan_tx.clone(), auth_tx, token)).await.is_err() {
+                                break 'WSErr Err(SimError::SendError)
+                            }
+                            match auth_rx.await {
+                                Ok(welcome) => {
+                                    break AuthKind::Token(welcome);
+                                }
+                                Err(_) => {
+                                    break AuthKind::Challenge
+                                }
+                            }
+                        }
+                        _ => {
+                            if let Err(e) = stream.send(WSMessage::Text("NACK".into())).await {
                                 break 'WSErr Err(e.into())
                             }
                         }
-                        _ => {}
                     }
                 }
             }
         };
-        if let Err(e) = stream.send(WSMessage::Text(format!("authed {auth_id}"))).await {
+        let ExtClientWelcome{token: auth_token, user_id, reply_chan} = match auth_kind {
+            AuthKind::Challenge => {
+                let (ack_tx, ack_rx) = oneshot::channel();
+                let (auth_tx, mut auth_rx) = oneshot::channel();
+                if settings.simulation_ext_client_tx.send(ExtClientNew::Auth(chan_tx, auth_tx, ack_tx)).await.is_err() {
+                    break 'WSErr Err(SimError::SendError)
+                }
+                let auth_token = match ack_rx.await {
+                    Ok(v) => v, Err(_) => break 'WSErr Err(SimError::CloseError)
+                };
+                if let Err(e) = stream.send(WSMessage::Text(format!("OK> !vm auth {}", auth_token))).await {
+                    break 'WSErr Err(e.into())
+                }
+                loop {
+                    tokio::select! { biased;
+                        res = &mut auth_rx => {
+                            match res {
+                                Ok(welcome) => break welcome,
+                                Err(_) => break 'WSErr Err(SimError::CloseError)
+                            }
+                        }
+                        ws = on_wsmessage(&mut stream) => {
+                            match ws {
+                                Ok(_) => {
+                                    if let Err(e) = stream.send(WSMessage::Text("NACK".into())).await {
+                                        break 'WSErr Err(e.into())
+                                    }
+                                }
+                                Err(_) => break 'WSErr Err(SimError::CloseError),
+                            }
+                        }
+                    }
+                }
+            }
+            AuthKind::Token(welcome) => {
+                welcome
+            }
+        };
+        if let Err(e) = stream.send(WSMessage::Text(format!("authed {user_id} {auth_token}"))).await {
             break 'WSErr Err(e.into())
         }
         loop {
@@ -611,7 +992,7 @@ async fn ext_handler(
                         if let Some(value) = value {
                             if let Err(e) = stream.send(match value {
                                 ClientData::Binary(value) => {
-                                    WSMessage::Binary(Arc::unwrap_or_clone(value).into())
+                                    WSMessage::Binary(Arc::unwrap_or_clone(value))
                                 }
                                 ClientData::Text(value) => WSMessage::Text(value.to_string()),
                             }).await {
@@ -621,7 +1002,9 @@ async fn ext_handler(
                             break Err(SimError::CloseError)
                         }
                     }
-                    ws = on_wsmessage(&mut stream) => break ws,
+                    ws = on_wsmessage(&mut stream) => {
+                        break ws
+                    }
                 }
             };
             match result {
@@ -631,33 +1014,63 @@ async fn ext_handler(
                 }
                 Ok(WSData::Text(s)) => {
                     let mut tokens = s.split_whitespace();
-                    match tokens.next() {
+                    let cmd = match tokens.next() {
                         Some("halt") => {
-                            if reply_chan.send(ExtMessage { user: auth_id, cmd: ExtCommand::ThreadHalt }).await.is_err() {
-                                break 'WSErr Err(SimError::SendError)
-                            }
+                            let Some(core_id) = tokens.next() else { continue };
+                            let Ok(core_id) = core_id.parse() else { continue };
+                            Some(ExtCommand::ThreadHalt(core_id))
                         }
                         Some("run") => {
-                            if reply_chan.send(ExtMessage { user: auth_id, cmd: ExtCommand::ThreadRun }).await.is_err() {
-                                break 'WSErr Err(SimError::SendError)
-                            }
+                            let Some(core_id) = tokens.next() else { continue };
+                            let Ok(core_id) = core_id.parse() else { continue };
+                            Some(ExtCommand::ThreadRun(core_id))
+                        }
+                        Some("ident") => {
+                            Some(ExtCommand::Ident)
                         }
                         Some("restart") => {
-                            if reply_chan.send(ExtMessage { user: auth_id, cmd: ExtCommand::ThreadRestart }).await.is_err() {
-                                break 'WSErr Err(SimError::SendError)
-                            }
+                            let Some(core_id) = tokens.next() else { continue };
+                            let Ok(core_id) = core_id.parse() else { continue };
+                            Some(ExtCommand::ThreadRestart(core_id))
                         }
                         Some("clear") => {
-                            if reply_chan.send(ExtMessage { user: auth_id, cmd: ExtCommand::ThreadClear }).await.is_err() {
-                                break 'WSErr Err(SimError::SendError)
-                            }
+                            let Some(core_id) = tokens.next() else { continue };
+                            let Ok(core_id) = core_id.parse() else { continue };
+                            Some(ExtCommand::ThreadClear(core_id))
                         }
-                        Some("get") => {
-                            if reply_chan.send(ExtMessage { user: auth_id, cmd: ExtCommand::ThreadGetState }).await.is_err() {
-                                break 'WSErr Err(SimError::SendError)
-                            }
+                        Some("sts") => {
+                            let Some(core_id) = tokens.next() else { continue };
+                            let Ok(core_id) = core_id.parse() else { continue };
+                            Some(ExtCommand::ThreadStateUpdates(Some(core_id)))
                         }
-                        _ => {}
+                        Some("nosts") => {
+                            Some(ExtCommand::ThreadStateUpdates(None))
+                        }
+                        Some("sta") => {
+                            let Some(core_id) = tokens.next() else { continue };
+                            let Ok(core_id) = core_id.parse() else { continue };
+                            Some(ExtCommand::ThreadGetState(core_id))
+                        }
+                        Some("w") => {
+                            let Some(core_id) = tokens.next() else { continue };
+                            let Ok(core_id) = core_id.parse() else { continue };
+                            Some(ExtCommand::LoadString(core_id, s))
+                        }
+                        Some("r") => {
+                            let Some(core_id) = tokens.next() else { continue };
+                            let Ok(core_id) = core_id.parse() else { continue };
+                            let Some(addr) = tokens.next() else { continue };
+                            let Ok(addr) = u16::from_str_radix(addr, 16) else { continue };
+                            let Some(count) = tokens.next() else { continue };
+                            let Ok(count) = u16::from_str_radix(count, 16) else { continue };
+                            Some(ExtCommand::ThreadRead(core_id, addr, count))
+                        }
+                        _ => None,
+                    };
+                    if let Some(cmd) = cmd {
+                        if reply_chan.send(ExtMessage { user: user_id, cmd }).await.is_err() {
+                            break 'WSErr Err(SimError::SendError)
+                        }
                     }
                 }
                 Ok(_) => { }
@@ -673,7 +1086,7 @@ async fn ext_handler(
 async fn vmio_handler(
     settings: &'static ServerState,
     stream: TcpStream, addr: SocketAddr
-) -> () {
+) {
     println!("VMIO connection from {}", addr);
     let res: Result<(), SimError> = 'WSErr: {
         if let Err(e) = stream.set_nodelay(true) {
@@ -686,7 +1099,7 @@ async fn vmio_handler(
                 Err(e) => break 'WSErr Err(e.into()),
             };
         let (chan_tx, mut chan_rx) = mpsc::channel::<ClientData>(16);
-        if let Err(_) = settings.simulation_vmio_tx.send(chan_tx).await {
+        if settings.simulation_vmio_tx.send(ClientChannelMessage::NewClient(chan_tx)).await.is_err() {
             break 'WSErr Err(SimError::SendError)
         }
         loop {
@@ -697,7 +1110,7 @@ async fn vmio_handler(
                     };
                     if let Err(e) = stream.send(match value {
                         ClientData::Binary(value) => {
-                            WSMessage::Binary(Arc::unwrap_or_clone(value).into())
+                            WSMessage::Binary(Arc::unwrap_or_clone(value))
                         }
                         ClientData::Text(value) => WSMessage::Text(value.to_string()),
                     }).await {
@@ -713,6 +1126,12 @@ async fn vmio_handler(
                 Some(Err(e)) => {
                     println!("disconnection from {} via {:#?}", addr, e);
                     break 'WSErr Err(e)
+                }
+                Some(Ok(WSData::Text(msg))) => {
+                    let Ok(message) = serde_json::from_str::<serde_json::Value>(&msg) else {
+                        continue;
+                    };
+                    settings.simulation_vmio_tx.try_send(ClientChannelMessage::JsonMessage(message)).ok();
                 }
                 Some(Ok(_)) => { }
                 None => {}
@@ -732,7 +1151,7 @@ struct ServerState {
     ext_listen_port: u16,
     ext_listen_address: String,
     should_run_rx: watch::Receiver<()>,
-    simulation_vmio_tx: mpsc::Sender<ClientSend>,
+    simulation_vmio_tx: mpsc::Sender<ClientChannelMessage>,
     simulation_ext_client_tx: mpsc::Sender<ExtClientNew>,
     help_message: ClientCommand,
 }

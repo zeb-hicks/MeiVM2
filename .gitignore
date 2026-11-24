@@ -1,6 +1,10 @@
 /target
+/web/dist
 node_modules
 *.js
 *.js.map
+/dist
 package_lock.json
 *.state
+*.backup
+

@@ -10,11 +10,28 @@ body {
 	font-family: sans-serif;
 	padding: 0px;
 	margin: 0px;
+	overflow: hidden;
+}
+canvas {
+	position: absolute;
+	top: 0px;
+	left: 0px;
+}
+#thing {
+	position: absolute;
+	left: 200px;
+	top: 10px;
+	font-family: monospace;
+	color: #eeeeee;
 }
 </style>
-<script src="overlay.js"></script>
+<script src="wave2.js"></script>
 </head>
 <body onload="overlay_main()">
-	<div><canvas id="render" width="1920" height="1080"></canvas></div>
+	<div>
+		<canvas id="marker" width="1920" height="1080"></canvas>
+		<canvas id="render" width="1920" height="1080"></canvas>
+		<div id="thing"></div>
+	</div>
 </body>
 </html>

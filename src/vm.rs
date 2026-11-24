@@ -1,40 +1,65 @@
-mod persist;
-mod register;
-mod opcode;
+pub mod persist;
+pub mod register;
+pub mod opcode;
+pub mod vectormath;
 
+use core::f32;
+use core::fmt::{Debug, Display};
 use std::{
-    collections::{HashMap, VecDeque}, fmt::Display, sync::Arc
+    collections::{HashMap, VecDeque}, sync::Arc
 };
+use std::iter::Iterator;
 use serde::{
-    de::{self, Visitor},
-    ser::{self, Serializer},
-    Serialize, Deserialize,
+    de::{self, Visitor}, ser::{self, SerializeStruct, Serializer}, Deserialize, Serialize
 };
+use rand::Rng;
 use register::VMRegister;
 use opcode::{ Opcode, VMError, RegIndex, Swizzle };
+use vectormath::{
+    Lerp,
+    Point2,
+};
 pub use persist::{write_persist, read_persist};
 
 const VM_INIT_USER_COUNT: usize = 128;
 const VM_INIT_PROC_COUNT: usize = 128;
-const MEM_PRIV_NV_START: u16 = 0x0040;
-const MEM_PRIV_NV_START_U: usize = MEM_PRIV_NV_START as usize;
-const MEM_PRIV_NVT_END: u16 = 0x0100;
-const MEM_PRIV_NV_END: u16 = 0x0300;
-const MEM_PRIV_NV_SIZE: usize = 192;
-const MEM_PRIV_IO_START: u16 = 0x0300;
-const MEM_PRIV_IO_END: u16 = 0x0400;
-const MEM_PRIV_RA_START: u16 = 0x400;
-const MEM_PRIV_RA_END: u16 = 0x800;
-const MEM_PRIV_V_START: u16 = 0x800;
-const MEM_PRIV_V_END: u16 = 0x1000;
-const MEM_PRIV_AREA_END: u16 = 0x1000;
-const MEM_SHARED_START: u16 = 0x1000;
-const MEM_SHARED_SIZE: u16 = 0x2000;
-const MEM_SHARED_END: u16 = MEM_SHARED_START + MEM_SHARED_SIZE;
-const MEM_SHARED_START_U: usize = MEM_SHARED_START as usize;
-const MEM_SHARED_SIZE_U: usize = MEM_SHARED_SIZE as usize;
+pub const MEM_PRIV_NV_START: u16 = 0x0040;
+pub const MEM_PRIV_NV_START_U: usize = MEM_PRIV_NV_START as usize;
+pub const MEM_PRIV_NVT_END: u16 = 0x0100;
+pub const MEM_PRIV_NV_END: u16 = 0x0300;
+pub const MEM_PRIV_NV_SIZE: usize = 192;
+pub const MEM_PRIV_IO_START: u16 = 0x0300;
+pub const MEM_PRIV_IO_END: u16 = 0x0400;
+pub const MEM_PRIV_RA_START: u16 = 0x400;
+pub const MEM_PRIV_RA_END: u16 = 0x800;
+pub const MEM_PRIV_V_START: u16 = 0x800;
+pub const MEM_PRIV_V_END: u16 = 0x1000;
+pub const MEM_PRIV_AREA_END: u16 = 0x1000;
+pub const MEM_SHARED_START: u16 = 0x1000;
+pub const MEM_SHARED_SIZE: u16 = 0x2000;
+pub const MEM_SHARED_END: u16 = MEM_SHARED_START + MEM_SHARED_SIZE;
+pub const MEM_SHARED_START_U: usize = MEM_SHARED_START as usize;
+pub const MEM_SHARED_SIZE_U: usize = MEM_SHARED_SIZE as usize;
+pub const MEM_BLOCK_WORDS: usize = 0x200usize;
+pub const MEM_BLOCK_SIZE: usize = 256;
+pub const MEM_BLOCK_START: usize = 0x10;
+pub const MEM_BLOCK_END: usize = MEM_BLOCK_START + MEM_BLOCK_SIZE;
+const MARGIN: f32 = 16.0;
+const SPACE_WIDTH: f32 = 1920.0;
+const SPACE_HEIGHT: f32 = 1080.0;
+const HALF_SPACE_WIDTH: f32 = SPACE_WIDTH * 0.5 + MARGIN;
+const HALF_SPACE_HEIGHT: f32 = SPACE_HEIGHT * 0.5 + MARGIN;
+const RIGHT_EDGE: f32 = SPACE_WIDTH + MARGIN * 2.0;
+const BOTTOM_EDGE: f32 = SPACE_HEIGHT + MARGIN * 2.0;
 const WORD_DELAY_PRIV_TO_SHARED: u32 = 64;
-const WORD_DELAY_PRIV_FROM_SHARED: u32 = 16;
+const WORD_DELAY_SHARED_TO_PRIV: u32 = 16;
+
+fn evil_point_wrapping_diff_function(a:Point2, b:Point2) -> Point2 {
+    Point2 {
+        x: ((a.x - b.x) + HALF_SPACE_WIDTH + RIGHT_EDGE) % RIGHT_EDGE - HALF_SPACE_WIDTH,
+        y: ((a.y - b.y) + HALF_SPACE_HEIGHT + BOTTOM_EDGE) % BOTTOM_EDGE - HALF_SPACE_HEIGHT,
+    }
+}
 
 fn inc_addr(addr: u16) -> u16 {
     let next = addr.wrapping_add(1);
@@ -56,11 +81,19 @@ fn inc_addr(addr: u16) -> u16 {
 fn is_priv_mem(addr: u16) -> bool {
     addr < MEM_PRIV_AREA_END
 }
+fn is_nta_mem(addr: u16) -> bool {
+    addr >= MEM_PRIV_NV_END && addr < MEM_PRIV_AREA_END
+}
+fn is_shared_mem(addr: u16) -> bool {
+    addr >= MEM_PRIV_AREA_END
+}
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 enum DeferredOp {
     DelayLoad(u8, RegIndex),
     DelayStore(u8),
+    WriteBack(RegIndex),
+    WriteBack2(RegIndex, RegIndex),
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]
@@ -87,44 +120,47 @@ impl Default for MemoryProtect {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct VMProtections {
-    pub c_load: bool,
-    pub bank: bool,
-    pub ex_addr: bool,
-    pub exec_halt: bool,
-    pub exec_sleep: bool,
+    pub pma_from_nta: MemoryProtect,
+    pub pma_from_sma: MemoryProtect,
+    pub nta_from_sma: MemoryProtect,
+    pub reg_saves: bool,
+    pub core_control: bool,
+    pub in_pma: bool, // PC in private mem
     pub in_nta: bool, // PC in private mem, but not thread private
     pub in_shared: bool, // PC in shared mem
-    pub from_nta: MemoryProtect,
-    pub from_shared: MemoryProtect,
+    pub exec_halt_inval: bool,
+    pub exec_sleep: bool,
 }
 
 impl From<u16> for VMProtections {
     fn from(value: u16) -> Self {
         Self {
-            c_load:      0 != value & (1<<0),
-            bank:        0 != value & (1<<1),
-            ex_addr:     0 != value & (1<<2),
-            exec_halt:   0 != value & (1<<4),
-            exec_sleep:  0 != value & (1<<5),
-            in_nta:      0 != value & (1<<6),
-            in_shared:   0 != value & (1<<7),
-            from_nta:    MemoryProtect::from(value >> 8),
-            from_shared: MemoryProtect::from(value >> 10),
+            pma_from_nta: MemoryProtect::from(value >> 0),
+            pma_from_sma: MemoryProtect::from(value >> 2),
+            nta_from_sma: MemoryProtect::from(value >> 4),
+            reg_saves:       0 != value & (1<<6),
+            core_control:    0 != value & (1<<7),
+            in_pma:          0 != value & (1<<8),
+            in_nta:          0 != value & (1<<9),
+            in_shared:       0 != value & (1<<10),
+            exec_halt_inval: 0 != value & (1<<12),
+            exec_sleep:      0 != value & (1<<13),
         }
     }
 }
 
 impl VMProtections {
     pub fn to_u16(&self) -> u16 {
-        (if self.c_load     {1<<0} else {0})
-        | (if self.bank       {1<<1} else {0})
-        | (if self.ex_addr    {1<<2} else {0})
-        | (if self.exec_halt  {1<<4} else {0})
-        | (if self.exec_sleep {1<<5} else {0})
-        | (if self.in_nta     {1<<6} else {0})
-        | (if self.in_shared  {1<<7} else {0})
-        | ((self.from_nta as u16) << 8)
-        | ((self.from_shared as u16) << 10)
+        ((self.pma_from_nta as u16) << 0)
+        | ((self.pma_from_sma as u16) << 2)
+        | ((self.nta_from_sma as u16) << 4)
+        | if self.reg_saves       {1<<6} else {0}
+        | if self.core_control    {1<<7} else {0}
+        | if self.in_pma          {1<<8} else {0}
+        | if self.in_nta          {1<<9} else {0}
+        | if self.in_shared       {1<<10} else {0}
+        | if self.exec_halt_inval {1<<12} else {0}
+        | if self.exec_sleep      {1<<13} else {0}
     }
 }
 impl ser::Serialize for VMProtections {
@@ -155,29 +191,42 @@ impl<'de> de::Deserialize<'de> for VMProtections {
     }
 }
 
+pub fn default_module_selects() -> [u16; 7] {
+    [0x1000, 0x1001, 0, 0x4000, 0x4040, 0x4050, 0x4051]
+}
+pub fn default_except_register() -> VMRegister {
+    VMRegister{x:MEM_PRIV_IO_START + 0x08, y:0, z:0, w:0}
+}
+
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
-pub struct VMProc {
+pub struct WaveProc {
     pub cval: [VMRegister; 8],
     pub reg: [VMRegister; 7],
     pub ins_ptr: VMRegister,
     #[serde(deserialize_with = "deserialize_vmproc_mem", serialize_with = "serialize_vmproc_mem")]
     pub priv_mem: [u16; MEM_PRIV_NV_SIZE],
-    sleep_for: u32,
+    pub sleep_for: u32,
     lval: VMRegister,
     rval: VMRegister,
     defer: Option<DeferredOp>,
     #[serde(default)]
-    pub current_ins: u16,
+    pub core_id: u16,
     #[serde(default)]
     pub current_ins_addr: u16,
     #[serde(default)]
     pub is_running: bool,
     #[serde(default)]
-    pub except_addr: u16,
+    pub save_ri: VMRegister,
+    #[serde(default = "default_except_register")]
+    pub save_except: VMRegister,
     #[serde(default)]
-    pub bank_select: u16,
+    pub bank1_select: u16,
     #[serde(default)]
     pub protect: VMProtections,
+    #[serde(default = "default_module_selects")]
+    pub mod_selects: [u16; 7],
+    #[serde(default)]
+    pub con_store: VMConsts,
     #[serde(default)]
     pub breakpoints: Vec<u16>,
     #[serde(default)]
@@ -223,7 +272,7 @@ fn deserialize_vmproc_mem<'de, D>(deserializer: D) -> Result<[u16; MEM_PRIV_NV_S
     deserializer.deserialize_bytes(LoadMem)
 }
 
-impl Display for VMProc {
+impl Display for WaveProc {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.sleep_for > 0 {
             write!(f, "SLEEP {}", self.sleep_for)?
@@ -236,7 +285,12 @@ impl Display for VMProc {
     }
 }
 
-impl VMProc {
+pub struct Cycle<'v> {
+    vm: &'v mut SimulationVM,
+    user: *mut VMUser,
+}
+
+impl WaveProc {
     fn new(proc_id: u16) -> Self {
         Self {
             cval: [
@@ -249,21 +303,24 @@ impl VMProc {
                 VMRegister{x:11, y:5, z:0, w:0},
                 VMRegister{
                     x:MEM_SHARED_START, y:MEM_PRIV_NV_START,
-                    z:MEM_PRIV_IO_START, w:MEM_PRIV_IO_START + proc_id * 4},
+                    z:MEM_PRIV_IO_START, w:MEM_PRIV_IO_START + 0x08},
             ],
             lval: VMRegister::default(),
             rval: VMRegister::default(),
+            core_id: (proc_id & 0xff) + 1,
             defer: None,
             reg: [VMRegister::default(); 7],
             ins_ptr: VMRegister{x:MEM_PRIV_NV_START, y:0, z:0, w:0}, // reg15.x is instruction pointer
             priv_mem: [0; MEM_PRIV_NV_SIZE],
             sleep_for: 0,
             is_running: false,
-            bank_select: 0,
-            except_addr: 0,
             current_ins_addr: 0,
-            current_ins: 0,
+            bank1_select: 0,
+            save_ri: VMRegister::default(),
+            save_except: default_except_register(),
             protect: VMProtections::default(),
+            mod_selects: default_module_selects(),
+            con_store: VMConsts::default(),
             breakpoints: Vec::new(),
             breakpoint_hit: None,
             breakpoint_skip_once: false,
@@ -352,7 +409,7 @@ impl VMProc {
             RegIndex::Ri => &self.ins_ptr,
         }
     }
-    fn dump(&self) -> () {
+    fn dump(&self) {
         println!("VM is {}", if self.is_running { "running" } else { "halted" });
         let mut ri = 0u32;
         let mut mi = 0usize;
@@ -379,22 +436,34 @@ impl VMProc {
             mi += 1;
         }
     }
-    fn read_mem(&self, vm: &SimulationVM, ctx: &mut VMUserContext, addr: u16) -> u16 {
+    fn read_mem(&mut self, ctx: &mut Cycle, addr: u16) -> u16 {
         match addr {
             0..0x40 => self.reg_index((addr >> 2).into()).index(addr as u8),
             MEM_PRIV_NV_START..MEM_PRIV_NVT_END =>
                 self.priv_mem[addr as usize - MEM_PRIV_NV_START_U],
-            MEM_PRIV_NVT_END..MEM_PRIV_NV_END => 0,
+            MEM_PRIV_NVT_END..MEM_PRIV_NV_END => {
+                let bank = self.bank1_select as usize;
+                if bank >= MEM_BLOCK_START && bank < MEM_BLOCK_END {
+                    let bank_index = bank - MEM_BLOCK_START;
+                    unsafe {
+                        let user = &mut *ctx.user;
+                        if bank_index >= user.mem_blocks.len() {
+                            user.mem_blocks.resize_with(bank_index + 1, || MemoryBlock::default());
+                        }
+                        user.mem_blocks[bank_index].mem[addr as usize - MEM_PRIV_NVT_END as usize]
+                    }
+                } else { 0 }
+            }
             MEM_PRIV_IO_START..MEM_PRIV_IO_END =>
-                ctx.read_io(addr - MEM_PRIV_IO_START),
+                read_io(self, ctx, addr - MEM_PRIV_IO_START),
             MEM_PRIV_RA_START..MEM_PRIV_RA_END => 0,
             MEM_PRIV_V_START..MEM_PRIV_V_END => 0,
             MEM_SHARED_START..MEM_SHARED_END =>
-                vm.memory[(addr as usize).wrapping_sub(MEM_SHARED_START_U)].0,
+                ctx.vm.memory[(addr as usize).wrapping_sub(MEM_SHARED_START_U)].0,
             _ => 0
         }
     }
-    fn write_mem(&mut self, vm: &mut SimulationVM, ctx: &mut VMUserContext, addr: u16, value: u16) {
+    fn write_mem(&mut self, ctx: &mut Cycle, addr: u16, value: u16) {
         match addr {
             0..0x40 =>
             if let Some(reg) = self.reg_index_mut((addr >> 2).into()) {
@@ -404,61 +473,180 @@ impl VMProc {
                 self.priv_mem[addr as usize - MEM_PRIV_NV_START_U] = value;
             }
             MEM_PRIV_NVT_END..MEM_PRIV_NV_END => {
+                let bank = self.bank1_select as usize;
+                if bank >= MEM_BLOCK_START && bank < MEM_BLOCK_END {
+                    let bank_index = bank - MEM_BLOCK_START;
+                    unsafe {
+                        let user = &mut *ctx.user;
+                        if bank_index >= user.mem_blocks.len() {
+                            user.mem_blocks.resize_with(bank_index + 1, || MemoryBlock::default());
+                        }
+                        user.mem_blocks[bank_index].mem[addr as usize - MEM_PRIV_NVT_END as usize] = value;
+                    }
+                }
             }
             MEM_PRIV_IO_START..MEM_PRIV_IO_END => {
-                ctx.write_io(addr - MEM_PRIV_IO_START, value);
+                write_io(self, ctx, addr - MEM_PRIV_IO_START, value);
             }
             MEM_PRIV_RA_START..MEM_PRIV_RA_END => {
             }
             MEM_PRIV_V_START..MEM_PRIV_V_END => {
             }
             MEM_SHARED_START..MEM_SHARED_END => {
-                vm.memory[(addr as usize).wrapping_sub(MEM_SHARED_START_U)].0 = value;
+                ctx.vm.memory[(addr as usize).wrapping_sub(MEM_SHARED_START_U)].0 = value;
             }
             _ => {}
         }
     }
-    fn run(&mut self, vm: &mut SimulationVM, ctx: &mut VMUserContext) -> Result<(), VMError> {
+
+    fn exception(&mut self, failure_flavour: VMError) -> Result<(), VMError> {
+        self.save_ri = self.ins_ptr;
+        self.protect.in_pma = false;
+        self.ins_ptr = self.save_except;
+        self.save_except = default_except_register();
+        if self.ins_ptr.x >= MEM_PRIV_IO_START
+            && self.ins_ptr.x < MEM_PRIV_IO_START + 0x20 {
+            return Err(failure_flavour)
+        }
+        return Ok(())
+    }
+
+    fn cycle(&mut self, ctx: &mut Cycle) -> Result<(), VMError> {
         if self.sleep_for > 0 {
             self.sleep_for -= 1;
             return Ok(())
         }
         if let Some(op) = self.defer.take() {
-            let is_priv_exec = is_priv_mem(self.current_ins_addr);
+            let is_nta_exec = is_nta_mem(self.current_ins_addr);
+            let is_shared_exec = is_shared_mem(self.current_ins_addr);
             #[cfg(test)]
             eprintln!("Deferred: {:x?} {} {}", op, self.lval, self.rval);
             match match op {
-                DeferredOp::DelayLoad(stage, result) => {
-                    let mem_addr = match stage & 7 {
-                        0 => { self.rval.x = self.read_mem(vm, ctx, self.lval.x); self.lval.x }
-                        1 => { self.rval.y = self.read_mem(vm, ctx, self.lval.y); self.lval.y }
-                        2 => { self.rval.z = self.read_mem(vm, ctx, self.lval.z); self.lval.z }
-                        3 => { self.rval.w = self.read_mem(vm, ctx, self.lval.w); self.lval.w }
-                        _ => { 0 }
+                DeferredOp::DelayLoad(mut stage, result) => 'op:{
+                    debug_assert!(stage != 0);
+                    let addr =
+                        if 0 != stage & 1 { self.lval.x } else
+                        if 0 != stage & 2 { self.lval.y } else
+                        if 0 != stage & 4 { self.lval.z } else
+                        if 0 != stage & 8 { self.lval.w } else {0};
+                    // access permission and delay
+                    let (delay, access) =
+                    if is_shared_exec == is_shared_mem(addr) {
+                        if 0x40 != (stage & 0xc0) {
+                            if 0 != stage & 1 { self.rval.x = self.read_mem(ctx, self.lval.x); }
+                            if 0 != stage & 2 { self.rval.y = self.read_mem(ctx, self.lval.y); }
+                            if 0 != stage & 4 { self.rval.z = self.read_mem(ctx, self.lval.z); }
+                            if 0 != stage & 8 { self.rval.w = self.read_mem(ctx, self.lval.w); }
+                            break 'op Ok(Some(result))
+                        }
+                        (0, MemoryProtect::Off)
+                    } else if is_shared_exec {
+                        if is_nta_mem(addr) {
+                            (WORD_DELAY_PRIV_TO_SHARED, self.protect.nta_from_sma)
+                        } else if is_priv_mem(addr) {
+                            (WORD_DELAY_PRIV_TO_SHARED, self.protect.pma_from_sma)
+                        } else {
+                            unimplemented!("unknown SMA access domain in DelayLoad");
+                        }
+                    } else if is_nta_exec {
+                        if is_priv_mem(addr) {
+                            (1, self.protect.pma_from_nta)
+                        } else {
+                            (WORD_DELAY_SHARED_TO_PRIV, MemoryProtect::Off)
+                        }
+                    } else { // private exec (probably)
+                        if is_shared_mem(addr) { // from shared
+                            (WORD_DELAY_SHARED_TO_PRIV, self.protect.pma_from_sma)
+                        } else { // from NTA
+                            (1, self.protect.pma_from_nta)
+                        }
                     };
-                    if (stage & 7) >= (stage >> 4) { Ok(Some(result)) } else {
-                        self.sleep_for =
-                            if is_priv_exec == is_priv_mem(mem_addr) { 0 }
-                            else if is_priv_exec { WORD_DELAY_PRIV_FROM_SHARED }
-                            else { WORD_DELAY_PRIV_TO_SHARED };
-                        Err(DeferredOp::DelayLoad(stage + 1, result))
+                    self.sleep_for = delay;
+                    if 0 == stage & 0x80 { // Init pre-load delay (if any)
+                        break 'op Err(DeferredOp::DelayLoad(stage | 0x80, result))
                     }
+                    let mem_val =
+                    match access {
+                        MemoryProtect::Off
+                        | MemoryProtect::ReadOnly => self.read_mem(ctx, addr),
+                        MemoryProtect::ReadZero => 0,
+                        MemoryProtect::AccessException => {
+                            self.ins_ptr.x = self.current_ins_addr;
+                            return self.exception(VMError::TempestH)
+                        }
+                    };
+                    if 0 != stage & 1 { self.rval.x = mem_val; stage &= !1; } else
+                    if 0 != stage & 2 { self.rval.y = mem_val; stage &= !2; } else
+                    if 0 != stage & 4 { self.rval.z = mem_val; stage &= !4; } else
+                    if 0 != stage & 8 { self.rval.w = mem_val; stage &= !8; }
+                    else { break 'op Ok(Some(result)) }
+                    Err(DeferredOp::DelayLoad(stage, result))
                 }
-                DeferredOp::DelayStore(stage) => {
-                    let mem_addr = match stage & 7 {
-                        0 => { self.write_mem(vm, ctx, self.lval.x, self.rval.x); self.lval.x }
-                        1 => { self.write_mem(vm, ctx, self.lval.y, self.rval.y); self.lval.y }
-                        2 => { self.write_mem(vm, ctx, self.lval.z, self.rval.z); self.lval.z }
-                        3 => { self.write_mem(vm, ctx, self.lval.w, self.rval.w); self.lval.w }
-                        _ => { 0 }
+                DeferredOp::DelayStore(mut stage) => 'op:{
+                    let addr =
+                        if 0 != stage & 1 { self.lval.x } else
+                        if 0 != stage & 2 { self.lval.y } else
+                        if 0 != stage & 4 { self.lval.z } else
+                        if 0 != stage & 8 { self.lval.w } else {0};
+                    // access permission and delay
+                    let (delay, access) =
+                    if is_shared_exec == is_shared_mem(addr) {
+                        if 0x40 != (stage & 0xc0) {
+                            if 0 != stage & 1 { self.write_mem(ctx, self.lval.x, self.rval.x); }
+                            if 0 != stage & 2 { self.write_mem(ctx, self.lval.y, self.rval.y); }
+                            if 0 != stage & 4 { self.write_mem(ctx, self.lval.z, self.rval.z); }
+                            if 0 != stage & 8 { self.write_mem(ctx, self.lval.w, self.rval.w); }
+                            break 'op Ok(None)
+                        }
+                        (0, MemoryProtect::Off)
+                    } else if is_shared_exec {
+                        if is_nta_mem(addr) {
+                            (WORD_DELAY_SHARED_TO_PRIV, self.protect.nta_from_sma)
+                        } else if is_priv_mem(addr) {
+                            (WORD_DELAY_SHARED_TO_PRIV, self.protect.pma_from_sma)
+                        } else { // sma to sma (should not hit this case)
+                            unimplemented!("unknown SMA access domain in DelayStore");
+                        }
+                    } else if is_nta_exec {
+                        if is_priv_mem(addr) { // nta to priv
+                            (1, self.protect.pma_from_nta)
+                        } else { // nta to shared
+                            (WORD_DELAY_PRIV_TO_SHARED, MemoryProtect::Off)
+                        }
+                    } else { // private exec (probably)
+                        if is_shared_mem(addr) { // priv to shared
+                            (WORD_DELAY_PRIV_TO_SHARED, MemoryProtect::Off)
+                        } else { // priv to nta
+                            (1, MemoryProtect::Off)
+                        }
                     };
-                    if (stage & 7) >= (stage >> 4) { Ok(None) } else {
-                        self.sleep_for =
-                            if is_priv_exec == is_priv_mem(mem_addr) { 0 }
-                            else if is_priv_exec { WORD_DELAY_PRIV_TO_SHARED }
-                            else { WORD_DELAY_PRIV_FROM_SHARED };
-                        Err(DeferredOp::DelayStore(stage + 1))
+                    self.sleep_for = delay;
+                    if 0 == stage & 0x80 { // Init pre-load delay (if any)
+                        break 'op Err(DeferredOp::DelayStore(stage | 0x80))
                     }
+                    let mem_val =
+                    if 0 != stage & 1 { stage &= !1; self.rval.x } else
+                    if 0 != stage & 2 { stage &= !2; self.rval.y } else
+                    if 0 != stage & 4 { stage &= !4; self.rval.z } else
+                    if 0 != stage & 8 { stage &= !8; self.rval.w }
+                    else { break 'op Ok(None) };
+                    match access {
+                        MemoryProtect::Off => self.write_mem(ctx, addr, mem_val),
+                        MemoryProtect::ReadOnly | MemoryProtect::ReadZero => {}
+                        MemoryProtect::AccessException => {
+                            self.ins_ptr.x = self.current_ins_addr;
+                            return self.exception(VMError::TempestH)
+                        }
+                    }
+                    Err(DeferredOp::DelayStore(stage))
+                }
+                DeferredOp::WriteBack(index) => Ok(Some(index)),
+                DeferredOp::WriteBack2(index_l, index_r) => {
+                    let lval = self.lval.clone();
+                    if let Some(wreg) = self.reg_index_mut(index_l) {
+                        *wreg = lval;
+                    }
+                    Ok(Some(index_r))
                 }
             } {
                 Err(defer) => {
@@ -510,21 +698,43 @@ impl VMProc {
             self.breakpoint_hit = None;
         }
         let is_priv_exec = is_priv_mem(addr);
-        self.ins_ptr.inc_addr();
-        let value = self.read_mem(vm, ctx, addr);
+        let is_nta_exec = is_nta_mem(addr);
+        let is_shm_exec = is_shared_mem(addr);
+        if (self.protect.in_shared && is_shm_exec)
+            || (self.protect.in_pma && is_priv_exec)
+            || (self.protect.in_nta && is_nta_exec) {
+            return self.exception(VMError::Explosion);
+        }
+        let value = self.read_mem(ctx, addr);
         self.current_ins_addr = addr;
-        self.current_ins = value;
+        self.ins_ptr.inc_addr();
         let opc = Opcode::parse(value);
+        #[cfg(test)]
+        eprintln!("EXEC: {:04x} {:?}", addr, opc);
         let src = ((value >> 8) & 0b1111) as u8;
         let dst = ((value >> 12) & 0b1111) as u8;
         let opt = ((value >> 4) & 0b1111) as u8;
         self.lval = self.reg_index(src.into()).clone();
         self.rval = self.reg_index(dst.into()).clone();
-        Ok(if let Some(wval) = match opc {
+        if let Some(wval) = match opc {
             Opcode::Nop => None,
-            Opcode::Invalid => Err(VMError::ProcessEnd)?,
-            Opcode::Halt => Err(VMError::CatchFire)?,
+            Opcode::Invalid => {
+                self.ins_ptr.x = addr;
+                return if self.protect.exec_halt_inval {
+                    self.exception(VMError::Zap)
+                } else { Err(VMError::Zap) }
+            }
+            Opcode::Halt => {
+                self.ins_ptr.x = addr;
+                return if self.protect.exec_halt_inval {
+                    self.exception(VMError::CatchFire)
+                } else { Err(VMError::CatchFire) }
+            }
             Opcode::Sleep(_) => {
+                if self.protect.exec_sleep {
+                    self.ins_ptr.x = addr;
+                    return self.exception(VMError::IceOver)
+                }
                 self.sleep_for = match dst & 3 {
                     0 => src as u32,
                     1 => self.lval.x as u32 & 0xff,
@@ -572,8 +782,18 @@ impl VMProc {
                 });
                 Some(self.rval)
             }
-            Opcode::Extra2 => Err(VMError::TempestH)?,
-            Opcode::Extra3 => Err(VMError::Zap)?,
+            Opcode::Extra2 => {
+                self.ins_ptr.x = addr;
+                return if self.protect.exec_halt_inval {
+                    self.exception(VMError::TempestH)
+                } else { Err(VMError::TempestH) }
+            }
+            Opcode::Extra3 => {
+                self.ins_ptr.x = addr;
+                return if self.protect.exec_halt_inval {
+                    self.exception(VMError::Zap)
+                } else { Err(VMError::Zap) }
+            }
             Opcode::HAdd(_, _) => {
                 let v = self.lval.x
                     .saturating_add(self.lval.y)
@@ -599,14 +819,55 @@ impl VMProc {
                 z: ((self.lval.z as u32).saturating_mul(self.rval.z as u32) >> 16) as u16,
                 w: ((self.lval.w as u32).saturating_mul(self.rval.w as u32) >> 16) as u16,
             }),
-            Opcode::Extra14 => Err(VMError::IceOver)?,
-            Opcode::Extra15 => Err(VMError::RockStone)?,
+            Opcode::Divide(_, _) => {
+                let quo = VMRegister{
+                    x: (self.lval.x).checked_div(self.rval.x).unwrap_or(0xffff),
+                    y: (self.lval.y).checked_div(self.rval.y).unwrap_or(0xffff),
+                    z: (self.lval.z).checked_div(self.rval.z).unwrap_or(0xffff),
+                    w: (self.lval.w).checked_div(self.rval.w).unwrap_or(0xffff),
+                };
+                let remain = VMRegister{
+                    x: (self.lval.x).checked_rem(self.rval.x).unwrap_or(self.lval.x),
+                    y: (self.lval.y).checked_rem(self.rval.y).unwrap_or(self.lval.y),
+                    z: (self.lval.z).checked_rem(self.rval.z).unwrap_or(self.lval.z),
+                    w: (self.lval.w).checked_rem(self.rval.w).unwrap_or(self.lval.w),
+                };
+                self.rval = quo;
+                self.lval = remain;
+                self.sleep_for = 18;
+                self.defer = Some(DeferredOp::WriteBack2(src.into(), dst.into()));
+                None
+            }
+            Opcode::RecpDivide(_, _) => {
+                let quo = VMRegister{
+                    x: (0x10000u32).checked_div(self.lval.x as u32).unwrap_or(0xffff) as u16,
+                    y: (0x10000u32).checked_div(self.lval.y as u32).unwrap_or(0xffff) as u16,
+                    z: (0x10000u32).checked_div(self.lval.z as u32).unwrap_or(0xffff) as u16,
+                    w: (0x10000u32).checked_div(self.lval.w as u32).unwrap_or(0xffff) as u16,
+                };
+                self.rval = quo;
+                self.sleep_for = 18;
+                self.defer = Some(DeferredOp::WriteBack(dst.into()));
+                None
+            }
+            Opcode::Extra14 => {
+                self.ins_ptr.x = addr;
+                return if self.protect.exec_halt_inval {
+                    self.exception(VMError::IceOver)
+                } else { Err(VMError::IceOver) }
+            }
+            Opcode::Extra15 => {
+                self.ins_ptr.x = addr;
+                return if self.protect.exec_halt_inval {
+                    self.exception(VMError::RockStone)
+                } else { Err(VMError::RockStone) }
+            }
             Opcode::Move(..) => {
                 if opt & 1 == 0 { self.rval.x = self.lval.x }
                 if opt & 2 == 0 { self.rval.y = self.lval.y }
                 if opt & 4 == 0 { self.rval.z = self.lval.z }
                 if opt & 8 == 0 { self.rval.w = self.lval.w }
-                Some(self.rval.clone())
+                Some(self.rval)
             }
             Opcode::Swizzle(..) => Some(VMRegister{
                 x: self.rval.index(opt),
@@ -622,10 +883,12 @@ impl VMProc {
             Opcode::StoreInc(src_reg, _, scale) |
             Opcode::Scatter(src_reg, _, scale) |
             Opcode::ScatterInc(src_reg, _, scale) => {
-                let mut lval = self.lval.clone();
+                let mut lval = self.lval;
+                let mut is_align = false;
                 match opc {
                     Opcode::Load(..) | Opcode::LoadInc(..) |
                     Opcode::Store(..) | Opcode::StoreInc(..) => {
+                        is_align = (self.lval.x & 0x3) == 0;
                         if scale > 0 { self.lval.y = lval.inc_addr() }
                         if scale > 1 { self.lval.z = lval.inc_addr() }
                         if scale > 2 { self.lval.w = lval.inc_addr() }
@@ -638,34 +901,31 @@ impl VMProc {
                         if scale > 1 { lval.z = inc_addr(lval.z) }
                         if scale > 2 { lval.w = inc_addr(lval.w) }
                     }
-                    _ => {}
+                    Opcode::Gather(..) |
+                    Opcode::Scatter(..) => {}
+                    _ => unreachable!("did you add load/store opcodes?")
                 }
-                let (delay, defer_op) = match opc {
+                let defer_op = match opc {
                     Opcode::Load(_, dst_reg, _) |
                     Opcode::LoadInc(_, dst_reg, _) |
                     Opcode::Gather(_, dst_reg, _) |
                     Opcode::GatherInc(_, dst_reg, _) => {
                         #[cfg(test)]
                         eprintln!("priv:pc:{},s:{} {:?} {} {}", is_priv_exec, is_priv_mem(self.lval.x), opc, self.lval, self.rval);
-                        (
-                        if is_priv_exec == is_priv_mem(self.lval.x) { 0 }
-                        else if is_priv_exec { WORD_DELAY_PRIV_FROM_SHARED }
-                        else { WORD_DELAY_PRIV_TO_SHARED },
-                        DeferredOp::DelayLoad(scale << 4, dst_reg)
-                        )
+                        DeferredOp::DelayLoad(
+                            if is_align {0x40} else {0}
+                            | (0x2u8 << scale).wrapping_sub(1), dst_reg)
                     }
                     Opcode::Store(..) |
                     Opcode::StoreInc(..) |
                     Opcode::Scatter(..) |
-                    Opcode::ScatterInc(..) => (
-                        if is_priv_exec == is_priv_mem(self.lval.x) { 0 }
-                        else if is_priv_exec { WORD_DELAY_PRIV_TO_SHARED }
-                        else { WORD_DELAY_PRIV_FROM_SHARED },
-                        DeferredOp::DelayStore(scale << 4)
-                        ),
+                    Opcode::ScatterInc(..) => {
+                        DeferredOp::DelayStore(
+                            if is_align {0x40} else {0}
+                            | (0x2u8 << scale).wrapping_sub(1) as u8)
+                    }
                     _ => unreachable!("did you add load/store opcodes?")
                 };
-                self.sleep_for = delay;
                 self.defer = Some(defer_op);
                 match (opc, self.reg_index_mut(src_reg)) {
                     (Opcode::LoadInc(..), Some(wreg)) |
@@ -675,6 +935,60 @@ impl VMProc {
                         *wreg = lval;
                     }
                     _ => {}
+                }
+                None
+            }
+            Opcode::IncA1x1(..) => {
+                if let Some(s_val) = self.reg_index_mut(src.into()) {
+                    s_val.inc_addr();
+                }
+                None
+            }
+            Opcode::IncA1x2(..) => {
+                if let Some(s_val) = self.reg_index_mut(src.into()) {
+                    s_val.inc_addr();
+                    s_val.inc_addr();
+                }
+                None
+            }
+            Opcode::IncA1x3(..) => {
+                if let Some(s_val) = self.reg_index_mut(src.into()) {
+                    s_val.inc_addr();
+                    s_val.inc_addr();
+                    s_val.inc_addr();
+                }
+                None
+            }
+            Opcode::IncA1x4(..) => {
+                if let Some(s_val) = self.reg_index_mut(src.into()) {
+                    s_val.inc_addr();
+                    s_val.inc_addr();
+                    s_val.inc_addr();
+                    s_val.inc_addr();
+                }
+                None
+            }
+            Opcode::IncA2x1(..) => {
+                if let Some(s_val) = self.reg_index_mut(src.into()) {
+                    s_val.x = inc_addr(s_val.x);
+                    s_val.y = inc_addr(s_val.y);
+                }
+                None
+            }
+            Opcode::IncA3x1(..) => {
+                if let Some(s_val) = self.reg_index_mut(src.into()) {
+                    s_val.x = inc_addr(s_val.x);
+                    s_val.y = inc_addr(s_val.y);
+                    s_val.z = inc_addr(s_val.z);
+                }
+                None
+            }
+            Opcode::IncA4x1(..) => {
+                if let Some(s_val) = self.reg_index_mut(src.into()) {
+                    s_val.x = inc_addr(s_val.x);
+                    s_val.y = inc_addr(s_val.y);
+                    s_val.z = inc_addr(s_val.z);
+                    s_val.w = inc_addr(s_val.w);
                 }
                 None
             }
@@ -772,9 +1086,9 @@ impl VMProc {
             Opcode::RILogiShift8          (_, _) => Some( operation8!(lval, rval => rval >> (8u8.wrapping_sub(lval) & 7))),
             Opcode::RIArithShift8         (_, _) => Some( operation8!(lval, rval => (rval as i8) >> (8u8.wrapping_sub(lval) & 7))),
             Opcode::RRotate8              (_, _) => Some( operation8!(lval, rval => rval.rotate_right(lval as u32 & 7))),
-            Opcode::LShiftLit8      (src_val, _) => Some( operation8!(   _, rval => rval << src_val)),
-            Opcode::RLogiShiftLit8  (src_val, _) => Some( operation8!(   _, rval => rval >> src_val)),
-            Opcode::RArithShiftLit8 (src_val, _) => Some( operation8!(   _, rval => (rval as i8) >> src_val)),
+            Opcode::LShiftLit8      (src_val, _) => Some( operation8!(   _, rval => rval.wrapping_shl(src_val as u32))),
+            Opcode::RLogiShiftLit8  (src_val, _) => Some( operation8!(   _, rval => rval.wrapping_shr(src_val as u32))),
+            Opcode::RArithShiftLit8 (src_val, _) => Some( operation8!(   _, rval => (rval as i8).wrapping_shr(src_val as u32))),
             Opcode::RotateLit8      (src_val, _) => Some( operation8!(   _, rval => rval.rotate_left(src_val as u32))),
             Opcode::LShift16              (_, _) => Some(operation16!(lval, rval => rval << (lval & 15))),
             Opcode::RLogiShift16          (_, _) => Some(operation16!(lval, rval => rval >> (lval & 15))),
@@ -784,20 +1098,82 @@ impl VMProc {
             Opcode::RILogiShift16         (_, _) => Some(operation16!(lval, rval => rval >> (16u16.wrapping_sub(lval) & 15))),
             Opcode::RIArithShift16        (_, _) => Some(operation16!(lval, rval => (rval as i16) >> (16u16.wrapping_sub(lval) & 15))),
             Opcode::RRotate16             (_, _) => Some(operation16!(lval, rval => rval.rotate_left(16u16.wrapping_sub(lval) as u32 & 15))),
-            Opcode::LShiftLit16     (src_val, _) => Some(operation16!(   _, rval => rval << src_val)),
-            Opcode::RLogiShiftLit16 (src_val, _) => Some(operation16!(   _, rval => rval >> src_val)),
-            Opcode::RArithShiftLit16(src_val, _) => Some(operation16!(   _, rval => (rval as i16) >> src_val)),
+            Opcode::LShiftLit16     (src_val, _) => Some(operation16!(   _, rval => rval.wrapping_shl(src_val as u32))),
+            Opcode::RLogiShiftLit16 (src_val, _) => Some(operation16!(   _, rval => rval.wrapping_shr(src_val as u32))),
+            Opcode::RArithShiftLit16(src_val, _) => Some(operation16!(   _, rval => (rval as i16).wrapping_shr(src_val as u32))),
             Opcode::RotateLit16     (src_val, _) => Some(operation16!(   _, rval => rval.rotate_right(src_val as u32))),
         } {
             if let Some(wreg) = self.reg_index_mut(dst.into()) {
                 *wreg = wval;
             }
-        })
+        }
+        Ok(())
     }
 }
 
 pub type MemoryType = [(u16, u16); MEM_SHARED_SIZE_U];
-pub type VMProcType = Box<VMProc>;
+pub type VMProcType = Box<WaveProc>;
+#[derive(PartialEq)]
+pub struct MemoryBlock {
+    pub mem: [u16; MEM_BLOCK_WORDS],
+}
+impl Default for MemoryBlock {
+    fn default() -> Self {
+        Self { mem: [0; MEM_BLOCK_WORDS] }
+    }
+}
+
+impl core::fmt::Debug for MemoryBlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MemoryBlock{..}")
+    }
+}
+impl<'de> Deserialize<'de> for MemoryBlock {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where D: de::Deserializer<'de> {
+        struct VisitInner;
+        impl<'de> de::Visitor<'de> for VisitInner {
+            type Value = MemoryBlock;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                write!(formatter, "struct MemoryBlock")
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+                where A: de::MapAccess<'de>, {
+                let mut mem = [0; MEM_BLOCK_WORDS];
+                while let Some(key) = map.next_key()? {
+                    match key {
+                        "mem" => {
+                            let memory_val: &[u8] = map.next_value()?;
+                            for (index, &b) in memory_val.iter().enumerate() {
+                                mem[index / 2] |= if (index & 1) != 0 { (b as u16) << 8 } else { b as u16 };
+                            }
+                        }
+                        _ => { let serde::de::IgnoredAny = map.next_value()?; }
+                    }
+                }
+                Ok(MemoryBlock { mem, })
+            }
+        }
+        deserializer.deserialize_struct("MemoryBlock", &["mem"], VisitInner)
+    }
+}
+
+impl Serialize for MemoryBlock {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where S: Serializer {
+        let mut out =
+            serializer.serialize_struct("MemoryBlock", 1)?;
+        let memory_block: &[u8] = unsafe { core::mem::transmute(self.mem.as_slice()) };
+        struct MemInner<'a>(&'a[u8]);
+        impl Serialize for MemInner<'_> {
+            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+            where S: Serializer { serializer.serialize_bytes(&self.0) }
+        }
+        out.serialize_field("mem", &MemInner(memory_block))?;
+        out.end()
+    }
+}
+
 
 #[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -814,14 +1190,14 @@ pub struct FlightModule {
     pub save_d: u16,
     pub save_e: u16,
     pub save_f: u16,
-    pub save_16: u16,
-    pub save_17: u16,
     #[serde(skip)]
     pub current_compass: u16,
     pub engine: u16,
     pub save_15: u16,
+    pub save_16: u16,
+    pub save_17: u16,
     pub color: u16,
-    pub color_mix: u16,
+    pub color_mix: u16, // TODO
 }
 impl Display for FlightModule {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -839,7 +1215,7 @@ impl Display for FlightModule {
     }
 }
 impl ModuleBank for FlightModule {
-    fn read_bank(&mut self, offset: u8) -> u16 {
+    fn read_bank(&mut self, _: &mut Cycle, offset: u8) -> u16 {
         match offset {
             0 => 1, 1 => 0x4000,
             0x4 => self.req_vel_x,
@@ -862,7 +1238,7 @@ impl ModuleBank for FlightModule {
             _ => 0
         }
     }
-    fn write_bank(&mut self, offset: u8, value: u16) {
+    fn write_bank(&mut self, _: &mut Cycle, offset: u8, value: u16) {
         match offset {
             0x04 => { self.req_vel_x = value; },
             0x05 => { self.req_vel_y = value; },
@@ -894,6 +1270,26 @@ pub struct NavModule {
     pub target_screen_y: u16,
     pub target_screen_z: u16, // just storage
     pub target_screen_w: u16, // just storage
+    pub target_select: u16, // done: [0] TODO: [1 2 N>2]
+    pub target_id_1: u16, // TODO
+    pub target_id_2: u16, // TODO
+    pub target_id_3: u16, // TODO
+    #[serde(skip)]
+    pub target_rel_dist_x: u16,
+    #[serde(skip)]
+    pub target_rel_dist_y: u16,
+    #[serde(skip)]
+    pub target_rel_vel_x: u16, // TODO
+    #[serde(skip)]
+    pub target_rel_vel_y: u16, // TODO
+    #[serde(skip)]
+    pub target_abs_heading_to: u16,
+    #[serde(skip)]
+    pub target_abs_heading_fro: u16,
+    #[serde(skip)]
+    pub target_rel_heading_to: u16,
+    #[serde(skip)]
+    pub target_rel_heading_fro: u16,
 }
 impl Display for NavModule {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -901,7 +1297,7 @@ impl Display for NavModule {
     }
 }
 impl ModuleBank for NavModule {
-    fn read_bank(&mut self, offset: u8) -> u16 {
+    fn read_bank(&mut self, _: &mut Cycle, offset: u8) -> u16 {
         match offset {
             0 => 1, 1 => 0x4050,
             0x4 => self.current_ship_x,
@@ -910,10 +1306,22 @@ impl ModuleBank for NavModule {
             0x9 => self.target_screen_y,
             0xa => self.target_screen_z,
             0xb => self.target_screen_w,
+            0xc => self.target_select,
+            0xd => self.target_id_1,
+            0xe => self.target_id_2,
+            0xf => self.target_id_3,
+            0x10 => self.target_rel_dist_x,
+            0x11 => self.target_rel_dist_y,
+            0x14 => self.target_rel_vel_x,
+            0x15 => self.target_rel_vel_y,
+            0x18 => self.target_abs_heading_to,
+            0x1a => self.target_abs_heading_fro,
+            0x1c => self.target_rel_heading_to,
+            0x1e => self.target_rel_heading_fro,
             _ => 0
         }
     }
-    fn write_bank(&mut self, offset: u8, value: u16) {
+    fn write_bank(&mut self, _: &mut Cycle, offset: u8, value: u16) {
         match offset {
             0x08 => { self.target_screen_x = value; },
             0x09 => { self.target_screen_y = value; },
@@ -924,33 +1332,192 @@ impl ModuleBank for NavModule {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
-pub struct VMShip {
-    pub x: f32, pub y: f32,
-    vel_x: f32, vel_y: f32,
-    accel_x: f32,
-    accel_y: f32,
-    pub heading: f32,
-    spin: f32,
-    #[serde(flatten)]
-    pub flight: FlightModule,
-    #[serde(flatten)]
-    pub nav: NavModule,
+pub struct RadModule {
+    pub scan_mem: u16,
+    #[serde(skip)]
+    pub number_scan_returns: u16,
+    #[serde(skip)]
+    pub scans: [(u16, u16, u32); 6],
 }
-impl Default for VMShip {
+impl Display for RadModule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "<TODO RAD>")
+    }
+}
+impl ModuleBank for RadModule {
+    fn read_bank(&mut self, _: &mut Cycle, offset: u8) -> u16 {
+        match offset {
+            0 => 1, 1 => 0x4040,
+            0x7 => self.number_scan_returns,
+            0x8 => self.scans[0].0,
+            0x9 => self.scans[0].1,
+            0xa => self.scans[0].2 as u16,
+            0xb => (self.scans[0].2 >> 16) as u16,
+
+            0xc => self.scans[1].0,
+            0xd => self.scans[1].1,
+            0xe => self.scans[1].2 as u16,
+            0xf => (self.scans[1].2 >> 16) as u16,
+
+            0x10 => self.scans[2].0,
+            0x11 => self.scans[2].1,
+            0x12 => self.scans[2].2 as u16,
+            0x13 => (self.scans[2].2 >> 16) as u16,
+
+            0x14 => self.scans[3].0,
+            0x15 => self.scans[3].1,
+            0x16 => self.scans[3].2 as u16,
+            0x17 => (self.scans[3].2 >> 16) as u16,
+
+            0x18 => self.scans[4].0,
+            0x19 => self.scans[4].1,
+            0x1a => self.scans[4].2 as u16,
+            0x1b => (self.scans[4].2 >> 16) as u16,
+
+            0x1c => self.scans[5].0,
+            0x1d => self.scans[5].1,
+            0x1e => self.scans[5].2 as u16,
+            0x1f => (self.scans[5].2 >> 16) as u16,
+            _ => 0
+        }
+    }
+    fn write_bank(&mut self, _: &mut Cycle, offset: u8, value: u16) {
+        match offset {
+            _ => {}
+        }
+    }
+}
+
+
+#[derive(Debug, PartialEq)]
+pub struct PhysicsEntity {
+    pub pos: Point2,
+    pub vel: Point2,
+    pub accel: Point2,
+    pub heading: f32,
+    pub head_vec: Point2,
+    pub spin: f32,
+}
+impl Default for PhysicsEntity {
     fn default() -> Self {
-        use rand::Rng;
-        let mut rng = rand::thread_rng();
-        let direction = rng.gen_range(0.0..core::f32::consts::TAU);
-        let speed: f32 = rng.gen_range(10.0..100.0);
         Self {
-            x: rng.gen_range(0.0..1920.0),
-            y: rng.gen_range(0.0..256.0),
-            vel_x: direction.cos() * speed, vel_y: direction.sin() * speed,
-            accel_x: 0.0, accel_y: 0.0,
-            spin: rng.gen_range(-5.0..5.0),
-            heading: rng.gen_range(0.0..1.0),
+            pos: Point2::default(),
+            vel: Point2::default(),
+            accel: Point2::default(),
+            heading: 0.0,
+            head_vec: Point2 { x: 0.0, y: -1.0 },
+            spin: 0.0,
+        }
+    }
+}
+
+impl PhysicsEntity {
+    pub fn randomize_position(&mut self) {
+        let mut rng = rand::thread_rng();
+        let (dir_s, dir_c) = rng.gen_range(0.0..f32::consts::TAU).sin_cos();
+        let speed: f32 = rng.gen_range(10.0..100.0);
+        self.pos = Point2::new(
+            rng.gen_range(0.0..RIGHT_EDGE),
+            rng.gen_range(0.0..BOTTOM_EDGE));
+        self.vel = Point2::new(dir_c, dir_s) * speed;
+        self.accel = Point2::default();
+        self.spin = rng.gen_range(-5.0..5.0);
+        self.heading = rng.gen_range(0.0..1.0);
+    }
+}
+impl<'de> Deserialize<'de> for PhysicsEntity {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where D: de::Deserializer<'de> {
+        struct VisitPhysicsEntity;
+        impl<'de> de::Visitor<'de> for VisitPhysicsEntity {
+            type Value = PhysicsEntity;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                write!(formatter, "struct PhysicsEntity")
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+                where A: de::MapAccess<'de>, {
+                let mut x: Option<f32> = None;
+                let mut y: Option<f32> = None;
+                let mut vx: Option<f32> = None;
+                let mut vy: Option<f32> = None;
+                let mut heading: Option<f32> = None;
+                let mut spin: Option<f32> = None;
+                while let Some(key) = map.next_key()? {
+                    match key {
+                        "x" => { x = Some(map.next_value()?); }
+                        "y" => { y = Some(map.next_value()?); }
+                        "vx" => { vx = Some(map.next_value()?); }
+                        "vy" => { vy = Some(map.next_value()?); }
+                        "hdg" => { heading = Some(map.next_value()?); }
+                        "s" => { spin = Some(map.next_value()?); }
+                        _ => {
+                            let serde::de::IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                let heading = heading.unwrap_or_default();
+                let (head_s, head_c) = (heading * f32::consts::TAU).sin_cos();
+                Ok(PhysicsEntity {
+                    pos: Point2::new(x.unwrap_or_default(), y.unwrap_or_default()),
+                    vel: Point2::new(vx.unwrap_or_default(), vy.unwrap_or_default()),
+                    accel: Point2::default(),
+                    heading, head_vec: Point2::new(head_s, -head_c),
+                    spin: spin.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_any(VisitPhysicsEntity)
+    }
+}
+
+impl Serialize for PhysicsEntity {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where S: Serializer {
+        let mut out = serializer.serialize_struct("PhysicsEntity", 6)?;
+        out.serialize_field("x", &self.pos.x)?;
+        out.serialize_field("y", &self.pos.y)?;
+        out.serialize_field("vx", &self.vel.x)?;
+        out.serialize_field("vy", &self.vel.y)?;
+        out.serialize_field("hdg", &self.heading)?;
+        out.serialize_field("s", &self.spin)?;
+        out.end()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NavEntry {
+    dist: f32,
+    eid: u32,
+    pos: Point2,
+    sine_norm: f32,
+    cosine_norm: f32,
+    r_cosine_norm: f32,
+}
+
+#[derive(Debug)]
+pub struct Ship {
+    pub phy: PhysicsEntity,
+    pub flight: FlightModule,
+    pub nav: NavModule,
+    pub rad: RadModule,
+    pub near: Vec<NavEntry>,
+    pub narrow: Option<NavEntry>,
+}
+impl PartialEq for Ship {
+    fn eq(&self, other: &Self) -> bool {
+        self.phy == other.phy
+            && self.flight == other.flight
+            && self.nav == other.nav
+            && self.rad == other.rad
+    }
+}
+
+impl Default for Ship {
+    fn default() -> Self {
+        Self {
+            phy: PhysicsEntity::default(),
             flight: FlightModule {
                 color: 0xffff,
                 ..Default::default()
@@ -958,18 +1525,23 @@ impl Default for VMShip {
             nav: NavModule {
                 ..Default::default()
             },
+            rad: RadModule {
+                ..Default::default()
+            },
+            near: Vec::with_capacity(8),
+            narrow: None,
         }
     }
 }
-impl Display for VMShip {
+impl Display for Ship {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "VMShip([{}, {}], [{}, {}] {:4x} {:4x})",
-            self.x, self.y, self.vel_x, self.vel_y,
-            (self.heading * 32768.0) as u16, self.flight.color
+        write!(f, "Ship([{}, {}], [{}, {}] {:4x} {:4x})",
+            self.phy.pos.x, self.phy.pos.y, self.phy.vel.x, self.phy.vel.y,
+            (self.phy.heading * 32768.0) as u16, self.flight.color
             )
     }
 }
-impl VMShip {
+impl Ship {
     pub fn set_color(&mut self, color: u32) {
         let (r, g, b) = ((color >> 16) as u8, (color >> 8) as u8, color as u8);
         self.flight.color =
@@ -978,23 +1550,76 @@ impl VMShip {
             (((b & 0b0011111000) as u16) >> 3);
     }
 }
+impl<'de> Deserialize<'de> for Ship {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where D: de::Deserializer<'de> {
+        struct VisitShip;
+        impl<'de> de::Visitor<'de> for VisitShip {
+            type Value = Ship;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                write!(formatter, "struct Ship")
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+                where A: de::MapAccess<'de>, {
+                let mut phy: Option<PhysicsEntity> = None;
+                let mut flight: Option<FlightModule> = None;
+                let mut nav: Option<NavModule> = None;
+                let mut rad: Option<RadModule> = None;
+                while let Some(key) = map.next_key()? {
+                    match key {
+                        "x" => { phy.get_or_insert_default().pos.x = map.next_value()?; }
+                        "y" => { phy.get_or_insert_default().pos.y = map.next_value()?; }
+                        "vx" => { phy.get_or_insert_default().vel.x = map.next_value()?; }
+                        "vy" => { phy.get_or_insert_default().vel.y = map.next_value()?; }
+                        "vel_x" => { phy.get_or_insert_default().vel.x = map.next_value()?; }
+                        "vel_y" => { phy.get_or_insert_default().vel.y = map.next_value()?; }
+                        "hdg" => { phy.get_or_insert_default().heading = map.next_value()?; }
+                        "heading" => { phy.get_or_insert_default().heading = map.next_value()?; }
+                        "s" => { phy.get_or_insert_default().spin = map.next_value()?; }
+                        "spin" => { phy.get_or_insert_default().spin = map.next_value()?; }
+                        "phy" => {
+                            phy = Some(map.next_value()?);
+                        }
+                        "flight" => { flight = Some(map.next_value()?); }
+                        "nav" => { nav = Some(map.next_value()?); }
+                        "rad" => { rad = Some(map.next_value()?); }
+                        _ => {
+                            let serde::de::IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                Ok(Ship {
+                    phy: phy.unwrap_or_default(),
+                    flight: flight.unwrap_or_default(),
+                    nav: nav.unwrap_or_default(),
+                    rad: rad.unwrap_or_default(),
+                    near: Vec::with_capacity(8),
+                    narrow: None,
+                })
+            }
+        }
+        deserializer.deserialize_any(VisitShip)
+    }
+}
 
-#[derive(Debug, PartialEq)]
-pub enum IOAction {
-    SetTST0(u16),
-    SetTER0(u16),
-    SetTPRT0(u16),
-    SetTBK0(u16),
-    SetTST1(u16),
-    SetTER1(u16),
-    SetTPRT1(u16),
-    SetTBK1(u16),
-    LoadConsts,
+impl Serialize for Ship {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where S: Serializer {
+        let mut out =
+            serializer.serialize_struct("Ship", 5)?;
+        // the hardcoded constant is EVIL, remember to update it!
+        out.serialize_field("V", &1)?;
+        out.serialize_field("phy", &self.phy)?;
+        out.serialize_field("flight", &self.flight)?;
+        out.serialize_field("rad", &self.rad)?;
+        out.serialize_field("nav", &self.nav)?;
+        out.end()
+    }
 }
 
 pub trait ModuleBank {
-    fn read_bank(&mut self, offset: u8) -> u16;
-    fn write_bank(&mut self, offset: u8, value: u16);
+    fn read_bank(&mut self, ctx: &mut Cycle, offset: u8) -> u16;
+    fn write_bank(&mut self, ctx: &mut Cycle, offset: u8, value: u16);
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -1002,11 +1627,11 @@ pub struct VMConsts {
     pub mem: [u16; 8*4],
 }
 impl ModuleBank for VMConsts {
-    fn read_bank(&mut self, offset: u8) -> u16 {
+    fn read_bank(&mut self, _: &mut Cycle, offset: u8) -> u16 {
         self.mem.get(offset as usize).map_or(0, |&v| v)
     }
 
-    fn write_bank(&mut self, offset: u8, value: u16) {
+    fn write_bank(&mut self, _: &mut Cycle, offset: u8, value: u16) {
         if let Some(slot) = self.mem.get_mut(offset as usize) {
             *slot = value;
         }
@@ -1016,80 +1641,80 @@ impl ModuleBank for VMConsts {
 #[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct VMThreadContext {
-    pub status: u16,
-    pub exc: u16,
-    pub ins: u16,
-    pub pc: u16,
-    pub bank: u16,
-    pub con_store: VMConsts,
 }
 
-#[derive(Debug, Serialize, Deserialize, PartialEq)]
-#[serde(default)]
-pub struct VMUserContext {
-    pub ship: VMShip,
-    pub user_login: String,
-    pub user_name: String,
-    pub user_color: u32,
-    pub user_color_loaded: bool,
-    #[serde(skip)]
-    pub ident_time: u32,
-    #[serde(skip)]
-    pub io_act: Option<IOAction>,
-    pub mod_selects: [u16; 7],
-    pub t0: VMThreadContext,
-    pub t1: VMThreadContext,
-}
-impl Default for VMUserContext {
-    fn default() -> Self {
-        Self {
-            ship: VMShip::default(),
-            user_color: 0xffffff,
-            user_color_loaded: false,
-            ident_time: 0,
-            mod_selects: [
-                0x1000, 0x1001, 0,
-                0x4000, 0x4040, 0x4050, 0x4051
-            ],
-            user_name: String::default(),
-            user_login: String::default(),
-            io_act: None,
-            t0: VMThreadContext::default(),
-            t1: VMThreadContext::default(),
-        }
-    }
-}
-impl ModuleBank for VMUserContext {
-    fn read_bank(&mut self, offset: u8) -> u16 {
+impl ModuleBank for WaveProc {
+    fn read_bank(&mut self, _: &mut Cycle, offset: u8) -> u16 {
         match offset {
-            0x0 => self.t0.status, // Thread 0
-            0x1 => self.t0.exc,
-            0x2 => self.t0.pc,
-            0x3 => self.t0.ins,
-            0x4 => self.t1.status, // Thread 1
-            0x5 => self.t1.exc,
-            0x6 => self.t1.pc,
-            0x7 => self.t1.ins,
-            0x8..0xc => 0, // Const, TUI
-            //0xc..0x10 => 0, // TID, Protections
-            0x10 => self.t0.bank, // thread 0 bank
-            0x14 => self.t1.bank, // thread 1 bank
+            0x0 => (if self.is_running {1} else {0}
+                | if self.sleep_for > 0 {1<<1} else {0}),
+            0x1 => self.core_id,
+            0x2 => self.protect.to_u16(),
+            0x3 => 0, // protection register future use maybe
+            0x4 => 0, // CCRL
+            0x5..0x8 => 0, // CUID
+            0x8 => self.save_except.x,
+            0x9 => self.save_except.y,
+            0xa => self.save_except.z,
+            0xb => self.save_except.w,
+            0xc => self.save_ri.x,
+            0xd => self.save_ri.y,
+            0xe => self.save_ri.z,
+            0xf => self.save_ri.w,
+            0x10 => 0,
+            0x11 => self.bank1_select, // thread 0 bank
+            0x12 => self.bank1_select, // thread 0 bank
+            0x13 => 0xf000,
+            0x18 => self.core_id,
             0x19..0x20 => self.mod_selects[offset as usize - 0x19],
             _ => 0,
         }
     }
 
-    fn write_bank(&mut self, offset: u8, value: u16) {
+    fn write_bank(&mut self, ctx: &mut Cycle, offset: u8, value: u16) {
+        let reg_enable = !self.protect.reg_saves || !self.is_running;
         match offset {
-            0x0..0x4 => {}, // Thread 0
-            0x4..0x8 => {}, // Thread 1
-            0x8 => { // Const
-                self.io_act = Some(IOAction::LoadConsts);
+            // Thread 0
+            0x0 => if (value & 1) != 0 && !self.is_running {
+                self.is_running = true;
             }
-            //0xc..0x10 => 0, // TID, Protections
-            0x10 => { self.t0.bank = value; }, // thread 0 bank
-            0x14 => { self.t1.bank = value; }, // thread 1 bank
-            0x19..0x20 => {
+            0x2 => if !self.is_running {
+                self.protect = VMProtections::from(value);
+            }
+            0x4 => if !self.protect.core_control || !self.is_running { // Const
+                self.sleep_for += 8;
+                let meme = &self.con_store.mem;
+                self.cval[0] = VMRegister{x:meme[ 0], y:meme[ 1], z:meme[ 2], w:meme[ 3]};
+                self.cval[1] = VMRegister{x:meme[ 4], y:meme[ 5], z:meme[ 6], w:meme[ 7]};
+                self.cval[2] = VMRegister{x:meme[ 8], y:meme[ 9], z:meme[10], w:meme[11]};
+                self.cval[3] = VMRegister{x:meme[12], y:meme[13], z:meme[14], w:meme[15]};
+                self.cval[4] = VMRegister{x:meme[16], y:meme[17], z:meme[18], w:meme[19]};
+                self.cval[5] = VMRegister{x:meme[20], y:meme[21], z:meme[22], w:meme[23]};
+                self.cval[6] = VMRegister{x:meme[24], y:meme[25], z:meme[26], w:meme[27]};
+                self.cval[7] = VMRegister{x:meme[28], y:meme[29], z:meme[30], w:meme[31]};
+            }
+            0x08 => if reg_enable { self.save_except.x = value; },
+            0x09 => if reg_enable { self.save_except.y = value; },
+            0x0a => if reg_enable { self.save_except.z = value; },
+            0x0b => if reg_enable { self.save_except.w = value; },
+            0x0c => if reg_enable { self.save_ri.x = value; },
+            0x0d => if reg_enable { self.save_ri.y = value; },
+            0x0e => if reg_enable { self.save_ri.z = value; },
+            0x0f => if reg_enable { self.save_ri.w = value; },
+            0x11 | 0x12 => if reg_enable { // thread 0 bank
+                unsafe {
+                    let value = value as usize;
+                    if value >= MEM_BLOCK_START && value < MEM_BLOCK_END {
+                        let value = value - MEM_BLOCK_START;
+                        let length = (*ctx.user).mem_blocks.len();
+                        if value > length {
+                            (*ctx.user).mem_blocks.reserve(value - length);
+                        }
+                    }
+                }
+                self.bank1_select = value;
+            },
+            0x19..0x20 => if reg_enable {
                 self.mod_selects[offset as usize - 0x19] = value;
             }
             _ => {},
@@ -1102,81 +1727,116 @@ enum IOModule {
     Module(u16),
 }
 
-impl VMUserContext {
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+pub struct VMUser {
+    #[serde(default)]
+    pub eid: u32,
+    #[serde(default = "default_thread0")]
+    pub proc: VMProcType,
+    #[serde(default = "default_thread1")]
+    pub agent: VMProcType,
+    pub ship: Ship,
+    pub user_login: String,
+    pub user_name: String,
+    pub user_color: u32,
+    pub user_color_loaded: bool,
+    #[serde(skip)]
+    pub ident_time: u32,
+    #[serde(skip)]
+    pub requested_fields: u32,
+    pub mem_blocks: Vec<MemoryBlock>,
+}
+fn default_thread0() -> Box<WaveProc> {
+    Box::new(WaveProc::new(0))
+}
+fn default_thread1() -> Box<WaveProc> {
+    Box::new(WaveProc::new(1))
+}
+
+impl Default for VMUser {
+    fn default() -> Self {
+        Self {
+            eid: 0,
+            proc: default_thread0(),
+            agent: default_thread1(),
+            ship: Ship::default(),
+            user_color: 0xffffff,
+            user_color_loaded: false,
+            ident_time: 0,
+            requested_fields: 0,
+            user_name: String::default(),
+            user_login: String::default(),
+            mem_blocks: Vec::new(),
+        }
+    }
+}
+
+impl VMUser {
     pub fn dump(&self) {
         println!("Context: {} {:6x}", self.user_login, self.user_color);
         println!("Ship: {}", self.ship);
         println!("Flight: {}", self.ship.flight);
         println!("Nav: {}", self.ship.nav);
     }
-    fn io_decode(&mut self, addr: u16) -> Option<(&mut dyn ModuleBank, u8)> {
+    fn io_decode<'p>(&'p mut self, proc: &'p mut WaveProc, addr: u16) -> Option<(&'p mut dyn ModuleBank, u8)> {
         let (io, offset) = match addr {
             0x00..0x20 => (IOModule::Thread, addr as u8),
-            0x20..0x40 => (IOModule::Module(self.mod_selects[0]), (addr - 0x20) as u8),
-            0x40..0x60 => (IOModule::Module(self.mod_selects[1]), (addr - 0x40) as u8),
-            0x60..0x80 => (IOModule::Module(self.mod_selects[2]), (addr - 0x60) as u8),
-            0x80..0xa0 => (IOModule::Module(self.mod_selects[3]), (addr - 0x80) as u8),
-            0xa0..0xc0 => (IOModule::Module(self.mod_selects[4]), (addr - 0xa0) as u8),
-            0xc0..0xe0 => (IOModule::Module(self.mod_selects[5]), (addr - 0xc0) as u8),
-            0xe0..0x100 => (IOModule::Module(self.mod_selects[6]), (addr - 0xe0) as u8),
+            0x20..0x40 => (IOModule::Module(proc.mod_selects[0]), (addr - 0x20) as u8),
+            0x40..0x60 => (IOModule::Module(proc.mod_selects[1]), (addr - 0x40) as u8),
+            0x60..0x80 => (IOModule::Module(proc.mod_selects[2]), (addr - 0x60) as u8),
+            0x80..0xa0 => (IOModule::Module(proc.mod_selects[3]), (addr - 0x80) as u8),
+            0xa0..0xc0 => (IOModule::Module(proc.mod_selects[4]), (addr - 0xa0) as u8),
+            0xc0..0xe0 => (IOModule::Module(proc.mod_selects[5]), (addr - 0xc0) as u8),
+            0xe0..0x100 => (IOModule::Module(proc.mod_selects[6]), (addr - 0xe0) as u8),
             _ => return None,
         };
         Some((match io {
-            IOModule::Thread => self,
-            IOModule::Module(0x1000) => &mut self.t0.con_store,
-            IOModule::Module(0x1001) => &mut self.t1.con_store,
+            IOModule::Thread => proc,
+            IOModule::Module(0x0001) => self.proc.as_mut(),
+            IOModule::Module(0x0002) => self.agent.as_mut(),
+            IOModule::Module(0x1001) => &mut self.proc.con_store,
+            IOModule::Module(0x1002) => &mut self.agent.con_store,
             IOModule::Module(0x4000) => &mut self.ship.flight,
+            IOModule::Module(0x4040) => &mut self.ship.rad,
             IOModule::Module(0x4050) => &mut self.ship.nav,
             IOModule::Module(_) => return None,
         }, offset))
     }
-    pub fn read_io(&mut self, addr: u16) -> u16 {
-        if let Some((thing, offset)) = self.io_decode(addr) {
-            thing.read_bank(offset)
+}
+
+pub fn read_io(proc: &mut WaveProc, ctx: &mut Cycle, addr: u16) -> u16 {
+    unsafe {
+        if let Some((thing, offset)) = (*ctx.user).io_decode(proc, addr) {
+            thing.read_bank(ctx, offset)
         } else { 0 }
     }
-    pub fn write_io(&mut self, addr: u16, value: u16) {
-        if let Some((thing, offset)) = self.io_decode(addr) {
-            thing.write_bank(offset, value)
-        } else {}
-    }
 }
 
-#[derive(Debug, Serialize, Deserialize, PartialEq)]
-pub struct VMUser {
-    #[serde(default = "default_thread0")]
-    pub proc: VMProcType,
-    #[serde(default = "default_thread1")]
-    pub agent: VMProcType,
-    #[serde(flatten)]
-    pub context: VMUserContext,
-}
-fn default_thread0() -> Box<VMProc> {
-    Box::new(VMProc::new(0))
-}
-fn default_thread1() -> Box<VMProc> {
-    Box::new(VMProc::new(1))
-}
-
-impl VMUser {
-    fn new() -> Self {
-        Self {
-            proc: default_thread0(),
-            agent: default_thread1(),
-            context: VMUserContext {
-                ship: VMShip::default(),
-                user_login: String::default(),
-                user_name: String::default(),
-                user_color: 0xffffff,
-                user_color_loaded: false,
-                ..Default::default()
-            }
+pub fn write_io(proc: &mut WaveProc, ctx: &mut Cycle, addr: u16, value: u16) {
+    unsafe {
+        if let Some((thing, offset)) = (*ctx.user).io_decode(proc, addr) {
+            thing.write_bank(ctx, offset, value)
         }
     }
 }
 
+pub struct Hit {
+    pos_normal: Point2,
+    lhs_pos: Point2,
+    lhs_vel: Point2,
+    lhs_spin: f32,
+    l_impulse: Point2,
+    rhs_pos: Point2,
+    rhs_vel: Point2,
+    rhs_spin: f32,
+    r_impulse: Point2,
+}
+
 pub struct SimulationVM {
     users: HashMap<u64, Box<VMUser>>,
+    collision_entities: Vec<*mut VMUser>,
+    collision_events: std::collections::VecDeque<Hit>,
+    collision_event: bool,
     processes: VecDeque<*mut VMUser>,
     memory: MemoryType,
 }
@@ -1203,11 +1863,16 @@ impl<'de> Deserialize<'de> for SimulationVM {
                             }
                         }
                         "users" => { users = map.next_value()?; }
-                        _ => {}
+                        _ => {
+                            let serde::de::IgnoredAny = map.next_value()?;
+                        }
                     }
                 }
                 let mut vm = SimulationVM {
                     users,
+                    collision_entities: Vec::with_capacity(VM_INIT_USER_COUNT),
+                    collision_events: VecDeque::with_capacity(24),
+                    collision_event: true,
                     processes: VecDeque::with_capacity(VM_INIT_PROC_COUNT),
                     memory,
                 };
@@ -1229,7 +1894,6 @@ impl<'de> Deserialize<'de> for SimulationVM {
 impl Serialize for SimulationVM {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where S: Serializer {
-        use ser::SerializeStruct;
         let mut out = serializer.serialize_struct("SimulationVM", 2)?;
         struct MemBlock([u8; MEM_SHARED_SIZE_U * 2]);
         let mut memory_block = [0u8; MEM_SHARED_SIZE_U * 2];
@@ -1248,14 +1912,12 @@ impl Serialize for SimulationVM {
 }
 
 pub trait VMAccessPriv {
-    fn read_priv(&self, addr: u16) -> u16;
-    fn write_priv(&mut self, addr: u16, value: u16);
+    fn read_priv(&self, core_id: u8, addr: u16) -> u16;
+    fn write_priv(&mut self, core_id: u8, addr: u16, value: u16);
 }
 unsafe impl Send for SimulationVM {}
 
-use std::iter::Iterator;
 pub struct VMThreads<'a> {
-    vm: &'a SimulationVM,
     iter: std::collections::vec_deque::Iter<'a, *mut VMUser>
 }
 impl Iterator for VMThreads<'_> {
@@ -1263,25 +1925,48 @@ impl Iterator for VMThreads<'_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let user = unsafe { self.iter.next()?.as_ref()? };
-        let val = user.proc.read_priv(user.proc.ins_ptr.x);
+        let val = user.read_priv(0, user.proc.ins_ptr.x);
         Some(format!("{} {:4x}: {}", user.proc, val, Opcode::parse(val)))
     }
 }
 
-impl VMAccessPriv for VMProc {
-    fn read_priv(&self, addr: u16) -> u16 {
+impl VMAccessPriv for VMUser {
+    fn read_priv(&self, core_id: u8, addr: u16) -> u16 {
+        let proc =
+            if core_id == 0 { self.proc.as_ref() }
+            else if core_id == 1 { self.agent.as_ref() }
+            else { return 0 };
         if addr < 0x40 {
-            self.reg_index((addr >> 2).into()).index(addr as u8)
+            proc.reg_index((addr >> 2).into()).index(addr as u8)
         } else if addr < MEM_PRIV_NVT_END {
-            self.priv_mem[addr as usize - MEM_PRIV_NV_START_U]
+            proc.priv_mem[addr as usize - MEM_PRIV_NV_START_U]
+        } else if addr < MEM_PRIV_NV_END {
+            let bank = proc.bank1_select as usize;
+            if bank >= MEM_BLOCK_START && bank < MEM_BLOCK_END {
+                let bank_index = bank - MEM_BLOCK_START;
+                self.mem_blocks[bank_index]
+                    .mem[addr as usize - MEM_PRIV_NVT_END as usize]
+            } else { 0 }
         } else { 0 }
     }
-    fn write_priv(&mut self, addr: u16, value: u16) {
+    fn write_priv(&mut self, core_id: u8, addr: u16, value: u16) {
+        let proc =
+            if core_id == 0 { self.proc.as_mut() }
+            else if core_id == 1 { self.agent.as_mut() }
+            else { return };
         if addr < 0x40 {
-            let reg = self.reg_index_priv_mut((addr >> 2).into());
+            let reg = proc.reg_index_priv_mut((addr >> 2).into());
             *reg.index_mut(addr as u8) = value;
         } else if addr < MEM_PRIV_NVT_END {
-            self.priv_mem[addr as usize - MEM_PRIV_NV_START_U] = value;
+            proc.priv_mem[addr as usize - MEM_PRIV_NV_START_U] = value;
+        } else if addr < MEM_PRIV_NV_END {
+            let bank = proc.bank1_select as usize;
+            if bank >= MEM_BLOCK_START && bank < MEM_BLOCK_END {
+                let bank_index = bank - MEM_BLOCK_START;
+                self.mem_blocks[bank_index]
+                    .mem[addr as usize - MEM_PRIV_NVT_END as usize]
+                    = value;
+            }
         }
     }
 }
@@ -1290,21 +1975,42 @@ impl SimulationVM {
     pub fn new() -> Box<Self> {
         Box::new(Self {
             users: HashMap::with_capacity(VM_INIT_USER_COUNT),
+            collision_entities: Vec::with_capacity(VM_INIT_USER_COUNT),
+            collision_events: VecDeque::with_capacity(24),
+            collision_event: true,
             processes: VecDeque::with_capacity(VM_INIT_PROC_COUNT),
             memory: [(0,0); MEM_SHARED_SIZE_U],
         })
     }
-    pub fn find_user<'a>(&'a mut self, user: u64) -> Option<&'a mut Box<VMUser>> {
-        if !self.users.contains_key(&user) {
-            self.users.insert(user, Box::new(VMUser::new()));
-        }
-        self.users.get_mut(&user)
+    pub fn find_user(&self, user: u64) -> Option<&VMUser> {
+        self.users.get(&user).map(|u| u.as_ref())
     }
-    pub fn make_user<'a>(&'a mut self, user: u64) -> &'a mut Box<VMUser> {
-        if !self.users.contains_key(&user) {
-            self.users.insert(user, Box::new(VMUser::new()));
-        }
+    pub fn find_user_mut(&mut self, user: u64) -> Option<&mut VMUser> {
+        self.users.get_mut(&user).map(|u| u.as_mut())
+    }
+    pub fn find_user_eid(&mut self, eid: u32) -> Option<&mut Box<VMUser>> {
+        self.users.values_mut().find(|user| user.eid == eid)
+    }
+    pub fn make_user(&mut self, user: u64) -> &mut Box<VMUser> {
+        self.users.entry(user).or_insert_with(|| {
+            let mut user = Box::new(VMUser::default());
+            user.ship.phy.randomize_position();
+            user
+        });
         self.users.get_mut(&user).unwrap()
+    }
+    pub fn sys_clear_shared(&mut self) {
+        for (v, _) in self.memory.iter_mut() {
+            *v = 0;
+        }
+    }
+    pub fn sys_clear_col(&mut self, mut col: usize) {
+        col <<= 5;
+        for (index, (v, _)) in self.memory.iter_mut().enumerate() {
+            if (index & 0x00e0) == col {
+                *v = 0;
+            }
+        }
     }
     pub fn sys_halt_all(&mut self) {
         for (_, user) in self.users.iter_mut() {
@@ -1333,7 +2039,7 @@ impl SimulationVM {
     }
     pub fn user_reset(&mut self, user: u64) {
         let user = self.make_user(user);
-        *user.proc = VMProc::new(0);
+        *user.proc = WaveProc::new(0);
     }
     pub fn user_restart(&mut self, user: u64) {
         let user = self.make_user(user);
@@ -1359,7 +2065,7 @@ impl SimulationVM {
     }
     pub fn agent_reset(&mut self, user: u64) {
         let user = self.make_user(user);
-        *user.agent = VMProc::new(1);
+        *user.agent = WaveProc::new(1);
     }
     pub fn agent_restart(&mut self, user: u64) {
         let user = self.make_user(user);
@@ -1370,32 +2076,19 @@ impl SimulationVM {
     pub fn user_new(&mut self, user: u64) -> &mut Box<VMUser> {
         self.make_user(user)
     }
-    pub fn user_find(&mut self, user: u64) -> Option<&mut Box<VMUser>> {
-        self.find_user(user)
-    }
     pub fn user_new_with_update(&mut self, user: u64, user_name: String, user_login: String, user_color: u32) {
         let user = self.make_user(user);
-        user.context.user_name = user_name;
-        user.context.user_login = user_login;
-        user.context.user_color = user_color;
-        if !user.context.user_color_loaded {
-            user.context.user_color_loaded = true;
-            user.context.ship.set_color(user_color);
-        }
-    }
-    pub fn user_update_if_exists(&mut self, user: u64, user_name: String, user_login: String, user_color: u32) {
-        let Some(user) = self.find_user(user) else { return };
-        user.context.user_name = user_name;
-        user.context.user_login = user_login;
-        user.context.user_color = user_color;
-        if !user.context.user_color_loaded {
-            user.context.user_color_loaded = true;
-            user.context.ship.set_color(user_color);
+        user.user_name = user_name;
+        user.user_login = user_login;
+        user.user_color = user_color;
+        if !user.user_color_loaded {
+            user.user_color_loaded = true;
+            user.ship.set_color(user_color);
         }
     }
     pub fn user_dump(&mut self, user: u64) {
         let user = self.make_user(user);
-        user.context.dump();
+        user.dump();
         user.proc.dump();
     }
     pub fn memory_invalidate(&mut self) {
@@ -1403,45 +2096,129 @@ impl SimulationVM {
             m.1 = !m.0
         }
     }
-    pub fn threads(&mut self) -> VMThreads {
+    pub fn threads(&mut self) -> VMThreads<'_> {
         VMThreads{
-            vm: self,
             iter: self.processes.iter()
         }
     }
-    pub fn tick(&mut self, tick_count: usize) -> Arc<Vec<u8>> {
+    pub fn velocities_mul(&mut self, factor: f32) {
+        for (_, user) in self.users.iter_mut() {
+            user.ship.phy.vel *= factor;
+        }
+    }
+    pub fn users_apply<F>(&mut self, mut apply: F)
+        where F: for<'a> FnMut(&'a mut VMUser, u64) -> (),
+    {
+        for (uid, user) in self.users.iter_mut() {
+            apply(user.as_mut(), *uid);
+        }
+    }
+    pub fn ships_apply<F>(&mut self, mut apply: F)
+        where F: for<'a> FnMut(&'a mut Ship, u64) -> (),
+    {
+        for (uid, user) in self.users.iter_mut() {
+            apply(&mut user.ship, *uid);
+        }
+    }
+    pub fn read_shared(&self, addr: u16) -> u16 {
+        match addr {
+            MEM_SHARED_START..MEM_SHARED_END =>
+                self.memory[
+                    (addr as usize)
+                    .wrapping_sub(MEM_SHARED_START_U)
+                ].0,
+            _ => 0
+        }
+    }
+    pub fn tick(&mut self, tick_count: usize) {
+        let mut rng = rand::thread_rng();
         let queue_size = self.processes.len();
         let mut ticks = 0;
         let delta_time = 0.018f32;
         let delta_time_s = delta_time * delta_time;
+        self.collision_entities.clear();
+        if self.collision_entities.len() < self.users.len() {
+            self.collision_entities.reserve(self.users.len() -  self.collision_entities.len());
+        }
+        let users = &raw const self.users;
+        /* 00  0,-12 */
+        /* 01  7, 12 */
+        /* 02 -7, 12 */
+        // radius^2 = 193
+        // radius = 13.892443989......
+        //let ship_radius = 13.9;
+        const SHIP_RADIUS: f32 = 10.0;
+        const SHIP_COLLIDER: f32 = SHIP_RADIUS * 2.0;
+        const SHIP_COLLIDER2: f32 = SHIP_COLLIDER * SHIP_COLLIDER;
+        //let ship_radius2 = 193.0f32 * 4.0;
         for (_, user) in self.users.iter_mut() {
-            if user.context.ident_time > 0 {
-                user.context.ident_time -= 1;
+            if user.eid == 0 {
+                let mut eid = rng.gen_range(1..=0xffff);
+                let mut retry = 0;
+                while unsafe {
+                    (&*users).iter().find(|(_, u)| u.eid != 0 && u.eid == eid).is_some()
+                } {
+                    eid = rng.gen_range(0..=0xffff);
+                    retry += 1;
+                    if retry > 50 {
+                        panic!("can not assign an eid");
+                    }
+                }
+                user.eid = eid;
             }
-            let ship = &mut user.context.ship;
-            ship.x += ship.vel_x * delta_time + ship.accel_x * delta_time_s;
-            ship.y += ship.vel_y * delta_time + ship.accel_y * delta_time_s;
-            ship.vel_x += ship.accel_x * delta_time;
-            ship.vel_y += ship.accel_y * delta_time;
-            ship.heading = (ship.heading + ship.spin * delta_time).fract();
-            let (head_s, head_c) = (ship.heading * core::f32::consts::TAU).sin_cos();
-            let engine_limited = ship.flight.engine & 15;
+            if user.ident_time > 0 {
+                user.ident_time -= 1;
+            }
+            //if self.collision_entities.len() == 0 { user.ident_time = 1; }
+            self.collision_entities.push(&raw mut **user);
+            let Ship {
+                phy,
+                flight,
+                nav,
+                rad: radar,
+                near: ship_near,
+                ..
+            } = &mut user.ship;
+            radar.number_scan_returns = 0;
+            for index in 0..6 {
+                if let Some(near) = ship_near.get(index) {
+                    radar.number_scan_returns += 1;
+                    radar.scans[index] = (near.dist.clamp(0.0, 65535.0) as u16, 1, near.eid);
+                } else {
+                    radar.scans[index] = (0, 0, 0);
+                }
+            }
+            let mut pos = phy.pos;
+            let mut vel = phy.vel;
+            let mut accel = phy.accel;
+            pos += vel * delta_time + accel * delta_time_s;
+            vel = vel + accel * delta_time;
+            let vel_abs = vel.length();
+            if vel_abs > 1024.0 {
+                vel = vel * vel_abs.recip() * 1024.0;
+            }
+            phy.heading = (phy.heading + phy.spin * delta_time).fract();
+            let (head_s, head_c) = (phy.heading * f32::consts::TAU).sin_cos();
+            phy.head_vec = Point2::new(head_s, -head_c);
+            let rot_x = Point2::new(head_c, head_s);
+            let rot_y = Point2::new(head_s, -head_c);
+            let engine_limited = flight.engine & 15;
             let engine_on = engine_limited != 0;
-            let gyro_abs = (ship.flight.engine & (16|32)) == (16|32);
-            let gyro_rel = (ship.flight.engine & (16|32)) == 16;
-            if gyro_abs && ship.flight.req_heading < 0x8000 {
-                let req = (ship.flight.req_heading & 0x7fff) as f32 * 0.000030517578125;
-                let delta = req - ship.heading;
+            let gyro_abs = (flight.engine & (16|32)) == (16|32);
+            let gyro_rel = (flight.engine & (16|32)) == 16;
+            if gyro_abs && flight.req_heading < 0x8000 {
+                let req = (flight.req_heading & 0x7fff) as f32 * 0.000030517578125;
+                let delta = (req + 0.5 - phy.heading) % 1.0 - 0.5;
                 const NYOOM: f32 = 4.5;
-                let spin = (delta * 8.0).clamp(-NYOOM, NYOOM);
-                ship.spin = spin;
+                phy.spin = (delta * 8.0).clamp(-NYOOM, NYOOM); 
                 //eprintln!("{:4x} {:1.7} {:1.7} {:1.7} {:1.7}",
-                //    ship.flight.req_heading, req,
-                //    ship.heading, delta, ship.spin);
+                //    flight.req_heading, req,
+                //    phy.heading, delta, phy.spin);
             }
+            // TODO try to pick the shorter of two spins about the rotation axis
+            // instead of biasing to zero
             if gyro_rel {
-                let spin = (ship.flight.req_heading as i16 as f32) * 0.00390625;
-                ship.spin = spin;
+                phy.spin = (flight.req_heading as i16 as f32) * 0.00390625;
             }
 //       -1.0                     0x0000 (0.0, 1.0)
 //       +Y         (-0.7, 0.7)      ^
@@ -1452,86 +2229,292 @@ impl SimulationVM {
 //    +-|--|-+  (-0.7, -0.7) 0x5000  |  0x3000 (0.7, -0.7)
 //       -Y                          v
 //                                0x4000 (0.0, -1.0)
-            let (rel_vel_x, rel_vel_y) = (
-                ship.vel_x * head_c + ship.vel_y * head_s,
-                ship.vel_x * head_s + ship.vel_y * -head_c,
-                );
-            ship.flight.current_vel_x = (rel_vel_x * 256.0).clamp(-32768.0, 32767.0) as i16 as u16;
-            ship.flight.current_vel_y = (rel_vel_y * 256.0).clamp(-32768.0, 32767.0) as i16 as u16;
-            if engine_on && 15 != engine_limited {
-                let (delta_x, delta_y) = (
-                    (ship.flight.req_vel_x as i16 as i32).wrapping_sub(ship.flight.current_vel_x as i16 as i32) as f32 * 0.00390625,
-                    (ship.flight.req_vel_y as i16 as i32).wrapping_sub(ship.flight.current_vel_y as i16 as i32) as f32 * 0.00390625
-                );
-                let delta_x = if delta_x < 0.0 {
-                    // thrust towards -X
-                    // aka the +X thruster
-                    if 0 != engine_limited & 4 {
-                        delta_x * 0.25
-                    } else { 0.0 }
+            let rel_vel = Point2::new(vel.dot(rot_x), vel.dot(rot_y));
+            flight.current_compass = ((phy.heading * 32768.0).round() as i32 as u16) & 0x7fff;
+            flight.current_vel_x = (rel_vel.x * 256.0).round().clamp(-32768.0, 32767.0) as i16 as u16;
+            flight.current_vel_y = (rel_vel.y * 256.0).round().clamp(-32768.0, 32767.0) as i16 as u16;
+            if engine_on {
+                let flight_req_vel = Point2::new(
+                    flight.req_vel_x as i16 as f32,
+                    flight.req_vel_y as i16 as f32);
+                let flight_cur_vel = Point2::new(
+                    flight.current_vel_x as i16 as f32,
+                    flight.current_vel_y as i16 as f32);
+                let delta = (flight_req_vel - flight_cur_vel) * 0.00390625;
+                // println!("ship: {:8.2},{:8.2} {:8.2},{:8.2} {:8.2},{:8.2} h{:04x}, s{:6.2} {:04x}:{:04x} {:6.2} {:6.2}",
+                //     pos.x, pos.y, rel_vel.x, rel_vel.y,
+                //     accel.x, accel.y,
+                //     flight.current_compass, phy.spin,
+                //     flight.req_vel_x, flight.req_vel_y,
+                //     delta.x, delta.y,
+                //     );
+                if 15 != engine_limited {
+                    let delta = Point2::new(if delta.x < 0.0 {
+                        // thrust towards -X
+                        // aka the +X thruster
+                        if 0 != engine_limited & 4 {
+                            delta.x.clamp(-0.25, 0.0)
+                        } else { 0.0 }
+                    } else {
+                        // thrust towards +X
+                        // aka the -X thruster
+                        if 0 != engine_limited & 8 {
+                            delta.x.clamp(0.0, 0.25)
+                        } else { 0.0 }
+                    },
+                    if delta.y < 0.0 {
+                        // thrust towards -Y
+                        // aka the +Y thruster
+                        if 0 != engine_limited & 1 {
+                            delta.y.clamp(-0.25, 0.0)
+                        } else { 0.0 }
+                    } else {
+                        // thrust towards +Y
+                        // aka the -Y thruster aka main engine
+                        if 0 != engine_limited & 2 {
+                            delta.y.clamp(0.0, 7.0)
+                        } else { 0.0 }
+                    });
+                    accel = Point2::new(delta.dot(rot_x), delta.dot(rot_y));
                 } else {
-                    // thrust towards +X
-                    // aka the -X thruster
-                    if 0 != engine_limited & 8 {
-                        delta_x * 0.25
-                    } else { 0.0 }
-                };
-                let delta_y = if delta_y < 0.0 {
-                    // thrust towards -Y
-                    // aka the +Y thruster
-                    if 0 != engine_limited & 1 {
-                        delta_y * 0.25
-                    } else { 0.0 }
-                } else {
-                    // thrust towards +Y
-                    // aka the -Y thruster aka main engine
-                    if 0 != engine_limited & 2 {
-                        delta_y * 7.0
-                    } else { 0.0 }
-                };
-                ship.accel_x = delta_x * head_c + delta_y * head_s;
-                ship.accel_y = delta_x * head_c + delta_y * -head_c;
-            } else if engine_on {
-                let (delta_x, delta_y) = (
-                    (ship.flight.req_vel_x as i16 as i32).wrapping_sub(ship.flight.current_vel_x as i16 as i32) as f32 * 0.00390625,
-                    (ship.flight.req_vel_y as i16 as i32).wrapping_sub(ship.flight.current_vel_y as i16 as i32) as f32 * 0.00390625
-                );
-                let delta_x = delta_x * 0.25;
-                let delta_y = if delta_y < 0.0 { delta_y * 0.25 } else { delta_y * 7.0 };
-                ship.accel_x = delta_x * head_c + delta_y * head_s;
-                ship.accel_y = delta_x * head_c + delta_y * -head_c;
+                    let delta = delta * Point2::new(0.25, if delta.y < 0.0 { 0.25 } else { 7.0 });
+                    accel = Point2::new(delta.dot(rot_x), delta.dot(rot_y));
+                }
             } else {
-                ship.accel_x = 0.0;
-                ship.accel_y = 0.0;
+                accel = Point2::default();
             }
-            const MARGIN: f32 = 16.0;
-            const RIGHT_EDGE: f32 = 1920.0 + MARGIN * 2.0;
-            const BOTTOM_EDGE: f32 = 1080.0 + MARGIN * 2.0;
-            if ship.x < 0.0 { ship.x += RIGHT_EDGE }
-            if ship.x > RIGHT_EDGE { ship.x -= RIGHT_EDGE }
-            if ship.y < 0.0 { ship.y += BOTTOM_EDGE }
-            if ship.y > BOTTOM_EDGE { ship.y -= BOTTOM_EDGE }
-            ship.nav.current_ship_x = ship.x.clamp(-32768.0, 32767.0) as i16 as u16;
-            ship.nav.current_ship_y = ship.y.clamp(-32768.0, 32767.0) as i16 as u16;
+            if pos.x < 0.0 {
+                pos.x += RIGHT_EDGE;
+                //vel.x = -vel.x;
+            }
+            if pos.x > RIGHT_EDGE {
+                pos.x -= RIGHT_EDGE;
+                //vel.x = -vel.x;
+            }
+            if pos.y < 0.0 {
+                pos.y += BOTTOM_EDGE;
+                //vel.y = -vel.y;
+            }
+            if pos.y > BOTTOM_EDGE {
+                pos.y -= BOTTOM_EDGE;
+                //vel.y = -vel.y;
+            }
+            nav.current_ship_x = pos.x.round().clamp(-32768.0, 32767.0) as i16 as u16;
+            nav.current_ship_y = pos.y.round().clamp(-32768.0, 32767.0) as i16 as u16;
+            if nav.target_select == 0 {
+                // TODO the point should be selected relative to the
+                // shortest path across wrapped screen space
+                let nav_target_screen = Point2::new(
+                    nav.target_screen_x as i16 as f32,
+                    nav.target_screen_y as i16 as f32
+                );
+                let target_point = nav_target_screen - pos;
+                let rel_target_point = Point2::new(target_point.dot(rot_x), target_point.dot(rot_y));
+                const NOT_QUITE_RADIANS_ANYMORE: f32 = f32::consts::TAU.recip();
+                let rel_heading = (rel_target_point.x).atan2(-rel_target_point.y) * NOT_QUITE_RADIANS_ANYMORE;
+                let abs_heading = (target_point.x).atan2(target_point.y) * NOT_QUITE_RADIANS_ANYMORE;
+                let i_rel_heading = ((rel_heading * 32768.0).round() as i32 & 0x7fff) as u16;
+                let i_abs_heading = ((abs_heading * 32768.0).round() as i32 & 0x7fff) as u16;
+                (
+                    nav.target_rel_dist_x,
+                    nav.target_rel_dist_y,
+                    nav.target_rel_vel_x,
+                    nav.target_rel_vel_y,
+                    nav.target_rel_heading_to,
+                    nav.target_rel_heading_fro,
+                    nav.target_abs_heading_to,
+                    nav.target_abs_heading_fro,
+                ) = (
+                    rel_target_point.x.round().clamp(-32768.0, 32767.0) as i16 as u16,
+                    rel_target_point.y.round().clamp(-32768.0, 32767.0) as i16 as u16,
+                    (-rel_vel.x * 256.0).round().clamp(-32768.0, 32767.0) as i16 as u16,
+                    (-rel_vel.y * 256.0).round().clamp(-32768.0, 32767.0) as i16 as u16,
+                    0x4000u16.wrapping_sub(i_rel_heading) & 0x7fff,
+                    i_rel_heading.wrapping_neg() & 0x7fff,
+                    0x4000u16.wrapping_sub(i_abs_heading) & 0x7fff,
+                    i_abs_heading.wrapping_neg() & 0x7fff,
+                );
+            }
+            // todo: put vectors into the ship struct, instead of this
+            phy.pos = pos;
+            phy.vel = vel;
+            phy.accel = accel;
         }
+        let entity_count = self.collision_entities.len();
+        for lhs_index in 0..entity_count {
+            unsafe {
+                let lhs_ptr = self.collision_entities[lhs_index];
+                let user = &mut (*lhs_ptr);
+                user.ship.near.clear();
+                user.ship.narrow = None;
+            };
+        }
+        for lhs_index in 0..entity_count {
+            //if lhs_index == 0 { unsafe{&mut *self.collision_entities[0]}.ident_time = 50; }
+            for rhs_index in (lhs_index + 1)..entity_count {
+                let (lhs_user, rhs_user) = unsafe {
+                    let lhs_ptr = self.collision_entities[lhs_index];
+                    let rhs_ptr = self.collision_entities[rhs_index];
+                    assert_ne!(lhs_ptr, rhs_ptr);
+                    (&mut (*lhs_ptr), &mut (*rhs_ptr))
+                };
+                let lhs_ship = &mut lhs_user.ship.phy;
+                let rhs_ship = &mut rhs_user.ship.phy;
+                let mut lhs_pos = lhs_ship.pos.clone();
+                let mut rhs_pos = rhs_ship.pos.clone();
+                let mut lhs_vel = lhs_ship.vel.clone();
+                let mut rhs_vel = rhs_ship.vel.clone();
+                let wrapped_dist = evil_point_wrapping_diff_function(lhs_pos, rhs_pos);
+
+                let dist_sq = lhs_pos.distance2(rhs_pos);
+                {
+                    let dist = wrapped_dist.length();
+                    let l_diff = (wrapped_dist).normal();
+                    let l_cosine = lhs_ship.head_vec.dot(-l_diff);
+                    let r_cosine = rhs_ship.head_vec.dot(l_diff);
+                    let l_nav = NavEntry {
+                        dist,
+                        eid: rhs_user.eid,
+                        pos: rhs_pos,
+                        sine_norm: lhs_ship.head_vec.crossed().dot(-l_diff),
+                        cosine_norm: l_cosine,
+                        r_cosine_norm: r_cosine,
+                    };
+                    let r_nav = NavEntry {
+                        dist,
+                        eid: lhs_user.eid,
+                        pos: lhs_pos,
+                        sine_norm: rhs_ship.head_vec.crossed().dot(l_diff),
+                        cosine_norm: r_cosine,
+                        r_cosine_norm: l_cosine,
+                    };
+                    let mut l_index = 0;
+                    let near = &mut lhs_user.ship.near;
+                    if l_cosine > 0.5 {
+                        if let Some(narrow) = &lhs_user.ship.narrow {
+                            if l_cosine + r_cosine > narrow.cosine_norm + narrow.r_cosine_norm {
+                                lhs_user.ship.narrow = Some(l_nav.clone());
+                            }
+                        } else {
+                            lhs_user.ship.narrow = Some(l_nav.clone());
+                        }
+                    }
+                    while l_index < near.len() && l_index < 8 {
+                        let l_item = &near[l_index];
+                        if l_item.dist >= dist { break }
+                        l_index += 1;
+                    }
+                    if l_index < 8 {
+                        near.insert(l_index, l_nav);
+                        if near.len() >= 8 { near.pop(); }
+                    }
+                    let mut l_index = 0;
+                    let near = &mut rhs_user.ship.near;
+                    if r_cosine > 0.5 {
+                        if let Some(narrow) = &rhs_user.ship.narrow {
+                            if r_cosine + l_cosine > narrow.cosine_norm + narrow.r_cosine_norm {
+                                rhs_user.ship.narrow = Some(r_nav.clone());
+                            }
+                        } else {
+                            rhs_user.ship.narrow = Some(r_nav.clone());
+                        }
+                    }
+                    while l_index < near.len() && l_index < 8 {
+                        let l_item = &near[l_index];
+                        if l_item.dist >= dist { break }
+                        l_index += 1;
+                    }
+                    if l_index < 8 {
+                        near.insert(l_index, r_nav);
+                        if near.len() >= 8 { near.pop(); }
+                    }
+                }
+                if dist_sq < SHIP_COLLIDER2 {
+                    let diff = (SHIP_COLLIDER2 - dist_sq).sqrt();
+                    let lr_norm = (rhs_pos - lhs_pos).normal();
+                    let lr_tan = Point2::new(lr_norm.y, -lr_norm.x);
+                    // if this is < 1.0, then energy wil be lost in each collision
+                    let vel_disipation_alpha = 1.0;
+                    let l_vel_dot = lhs_vel.dot(lr_norm) * vel_disipation_alpha;
+                    let r_vel_dot = rhs_vel.dot(lr_norm) * vel_disipation_alpha;
+                    let l_tan_vel_dot = (lhs_vel).dot(lr_tan) * vel_disipation_alpha;
+                    let r_tan_vel_dot = (rhs_vel).dot(-lr_tan) * vel_disipation_alpha;
+                    let d_vel_dot = lhs_vel.normal().dot(-rhs_vel.normal());
+                    let l_impulse = lr_norm * l_vel_dot;
+                    let r_impulse = lr_norm * r_vel_dot;
+                    const UNSPIN: f32 = (f32::consts::TAU * SHIP_RADIUS).recip();
+                    let maybe_friction = 0.5f32;
+                    let l_spin = lhs_ship.spin.lerp(-rhs_ship.spin, maybe_friction) + (l_tan_vel_dot - r_tan_vel_dot) * d_vel_dot * UNSPIN;
+                    let r_spin = rhs_ship.spin.lerp(-lhs_ship.spin, maybe_friction) + (r_tan_vel_dot - l_tan_vel_dot) * d_vel_dot * -UNSPIN;
+                    self.collision_events.push_back(Hit {
+                        pos_normal: lr_norm,
+                        lhs_pos, lhs_vel,
+                        lhs_spin: lhs_ship.spin,
+                        l_impulse,
+                        rhs_pos, rhs_vel,
+                        rhs_spin: rhs_ship.spin,
+                        r_impulse,
+                    });
+                    self.collision_event = true;
+                    if self.collision_events.len() > 20 {
+                        self.collision_events.pop_front();
+                    }
+                    lhs_vel += r_impulse - l_impulse;
+                    rhs_vel += l_impulse - r_impulse;
+                    // if lhs_index == 0 {
+                    //     println!("ow! {rhs_index} t={lr_tan} ld={l_tan_vel_dot:6.5} rd={r_tan_vel_dot:6.5}");
+                    // }
+                    lhs_pos += lr_norm * (diff * -0.5);
+                    rhs_pos += lr_norm * (diff * 0.5);
+                    lhs_ship.pos = lhs_pos;
+                    rhs_ship.pos = rhs_pos;
+                    lhs_ship.vel = lhs_vel;
+                    rhs_ship.vel = rhs_vel;
+                    lhs_ship.spin = l_spin;
+                    rhs_ship.spin = r_spin;
+                    // collision response... maybe
+                    // maybe possible ways of doing this
+                    // dot the velocities (maybe)
+                    // bounce the ships relative to the positions and velocities
+                    // velocity exchange based on the dot
+                    //
+                }
+            }
+        }
+        let mut energy = 0f64;
+        for lhs_index in 0..entity_count {
+            unsafe {
+                let lhs_ptr = self.collision_entities[lhs_index];
+                energy += (*lhs_ptr).ship.phy.vel.length2() as f64;
+            };
+        }
+        //eprint!("ENERGY: {energy}\r");
         while ticks < tick_count {
             let mut proc_index = 0;
             while proc_index < queue_size {
                 if let Some(user_proc) = self.processes.pop_front() {
-                    let user_ref = unsafe { &mut *user_proc };
-                    let still_running = if user_ref.proc.is_running {
-                        match user_ref.proc.run(self, &mut user_ref.context) {
-                            Ok(()) => true,
+                    let mut procs = unsafe {[
+                        (*user_proc).proc.as_mut(),
+                        (*user_proc).agent.as_mut(),
+                    ]};
+                    let mut still_running = false;
+                    let mut ctx = Cycle {
+                        vm: self,
                             Err(VMError::Breakpoint) => { user_ref.proc.is_running = false; false }
-                            Err(_) => { user_ref.proc.is_running = false; false }
+                        user: user_proc,
+                    };
+                    for proc in procs.iter_mut() {
+                        if proc.is_running {
+                            match proc.cycle(&mut ctx) {
+                                Ok(()) => {}
+                                Err(VMError::Breakpoint) => { user_ref.agent.is_running = false; false }
+                            Err(_) => { proc.is_running = false; }
+                            }
                         }
-                    } else {false} | if user_ref.agent.is_running {
-                        match user_ref.agent.run(self, &mut user_ref.context) {
-                            Ok(()) => true,
-                            Err(VMError::Breakpoint) => { user_ref.agent.is_running = false; false }
-                            Err(_) => { user_ref.agent.is_running = false; false }
-                        }
-                    } else {false};
+                    }
+                    for proc in procs {
+                        if proc.is_running { still_running = true; }
+                    }
                     if still_running {
                         // reschedule
                         self.processes.push_back(user_proc);
@@ -1541,6 +2524,9 @@ impl SimulationVM {
             }
             ticks += 1;
         }
+    }
+
+    pub fn delta_encode(&mut self) -> Arc<Vec<u8>> {
         let mut out: Vec<u8> = Vec::with_capacity(0x2000);
         let mut offset = 0u32;
         let mut runlength = 0u32;
@@ -1548,7 +2534,7 @@ impl SimulationVM {
         for (val, old) in self.memory.iter_mut() {
             const MEMSIZE: u32 = 1;
             if val == old { // the words are similar
-                let mut newoffset = offset + MEMSIZE;
+                let newoffset = offset + MEMSIZE;
                 if runlength > 0 {
                     // writes the length into the current
                     // header
@@ -1559,7 +2545,6 @@ impl SimulationVM {
                 offset = newoffset;
             } else { // the words differ
                 *old = *val;
-                let mut newlength = runlength + MEMSIZE;
                 // add a header if we didn't write one yet
                 if runlength == 0 {
                     if offset > u8::MAX as u32 {
@@ -1574,30 +2559,33 @@ impl SimulationVM {
                         out.push(2);
                         out.push(offset as u8);
                     }
-                    runpos = out.len(); out.push(0u8); // placeholder for runlength
-                } else if newlength > u8::MAX as u32 {
-                    out[runpos] = runlength as u8;
-                    newlength = 0;
+                    runpos = out.len();
+                    out.push(0u8); // placeholder for runlength
                 }
                 // encode the word
                 out.push(*val as u8);
                 out.push((*val >> 8) as u8);
+                runlength += MEMSIZE;
                 offset = 0; // from last similar word
-                runlength = newlength;
+                if runlength == u8::MAX as u32 {
+                    out[runpos] = runlength as u8;
+                    runpos = !0;
+                    runlength = 0;
+                }
             }
         }
         if runlength > 0 {
             out[runpos] = runlength as u8;
         }
-        out.reserve(1 + 9 * self.users.len());
+        out.reserve(1 + 11 * self.users.len());
         out.push(4); // prepare to update the ships
-        for (_, user) in self.users.iter() {
-            let ship = &user.context.ship;
-            let x = ship.x as i16 as u16;
-            let y = ship.y as i16 as u16;
-            let h = (ship.heading * 32768.0) as i16 as u16;
+        for (_ , user) in self.users.iter_mut() {
+            let ship = &user.ship;
+            let x = ship.phy.pos.x as i16 as u16;
+            let y = ship.phy.pos.y as i16 as u16;
+            let h = (ship.phy.heading * 32768.0) as i16 as u16;
             let c = ship.flight.color;
-            if user.context.ident_time > 0 {
+            if user.ident_time > 0 {
                 out.push(6); // with IDENT
             } else {
                 out.push(5); // simple update
@@ -1606,16 +2594,75 @@ impl SimulationVM {
             out.push(y as u8); out.push((y >> 8) as u8);
             out.push(h as u8); out.push((h >> 8) as u8);
             out.push(c as u8); out.push((c >> 8) as u8);
-            if user.context.ident_time > 0 { // with IDENT
-                out.push(user.context.user_login.len() as u8);
-                out.extend(user.context.user_login.bytes());
+            out.extend_from_slice(&user.eid.to_le_bytes());
+            if user.requested_fields != 0 {
+                out.push(8); // with user_login
+                out.push(user.requested_fields as u8);
+                if user.requested_fields & 2 != 0 {
+                    out.push(
+                        if user.proc.is_running {1} else {0}
+                        | if user.agent.is_running {2} else {0}
+                    );
+                    out.extend_from_slice(&user.proc.ins_ptr.x.to_le_bytes());
+                    out.extend_from_slice(&user.proc.sleep_for.to_le_bytes());
+                    out.extend_from_slice(&user.agent.ins_ptr.x.to_le_bytes());
+                    out.extend_from_slice(&user.agent.sleep_for.to_le_bytes());
+                }
+                if user.requested_fields & 1 != 0 {
+                    out.push(user.user_login.len() as u8);
+                    out.extend(user.user_login.bytes());
+                    out.push(user.user_name.len() as u8);
+                    out.extend(user.user_name.bytes());
+                }
+                user.requested_fields &= !1;
             }
+            for item in user.ship.near.iter() {
+                out.push(9);
+                out.extend_from_slice(&item.pos.x.to_le_bytes());
+                out.extend_from_slice(&item.pos.y.to_le_bytes());
+                out.extend_from_slice(&item.dist.to_le_bytes());
+                out.extend_from_slice(&item.sine_norm.to_le_bytes());
+                out.extend_from_slice(&item.cosine_norm.to_le_bytes());
+            }
+            if let Some(item) = &user.ship.narrow {
+                out.push(10);
+                out.extend_from_slice(&item.pos.x.to_le_bytes());
+                out.extend_from_slice(&item.pos.y.to_le_bytes());
+                out.extend_from_slice(&item.dist.to_le_bytes());
+                out.extend_from_slice(&item.eid.to_le_bytes());
+                out.extend_from_slice(&item.sine_norm.to_le_bytes());
+                out.extend_from_slice(&item.cosine_norm.to_le_bytes());
+                out.extend_from_slice(&item.r_cosine_norm.to_le_bytes());
+            }
+        }
+        if self.collision_event {
+            self.collision_event = false;
+            for hit in self.collision_events.iter() {
+                out.push(7);
+                out.extend_from_slice(&hit.pos_normal.x.to_le_bytes());
+                out.extend_from_slice(&hit.pos_normal.y.to_le_bytes());
+                out.extend_from_slice(&hit.lhs_pos.x.to_le_bytes());
+                out.extend_from_slice(&hit.lhs_pos.y.to_le_bytes());
+                out.extend_from_slice(&hit.lhs_vel.x.to_le_bytes());
+                out.extend_from_slice(&hit.lhs_vel.y.to_le_bytes());
+                out.extend_from_slice(&hit.lhs_spin.to_le_bytes());
+                out.extend_from_slice(&hit.rhs_pos.x.to_le_bytes());
+                out.extend_from_slice(&hit.rhs_pos.y.to_le_bytes());
+                out.extend_from_slice(&hit.rhs_vel.x.to_le_bytes());
+                out.extend_from_slice(&hit.rhs_vel.y.to_le_bytes());
+                out.extend_from_slice(&hit.rhs_spin.to_le_bytes());
+                out.extend_from_slice(&hit.l_impulse.x.to_le_bytes());
+                out.extend_from_slice(&hit.l_impulse.y.to_le_bytes());
+                out.extend_from_slice(&hit.r_impulse.x.to_le_bytes());
+                out.extend_from_slice(&hit.r_impulse.y.to_le_bytes());
+            }
+            self.collision_events.clear();
         }
         Arc::new(out)
     }
 }
 
-pub fn vm_write(split: &mut std::str::SplitWhitespace, vmproc: &mut dyn VMAccessPriv, start_addr: u16) -> () {
+pub fn vm_write(split: &mut std::str::SplitWhitespace, user: &mut dyn VMAccessPriv, core_id: u8, start_addr: u16) {
     let mut val: u16 = 0;
     let mut addr = start_addr;
     let order = [12u32,8,4,0];
@@ -1638,6 +2685,7 @@ pub fn vm_write(split: &mut std::str::SplitWhitespace, vmproc: &mut dyn VMAccess
                 'ᚢ' => {
                     let ofs = unorder[ofs_index as usize];
                     val >>= ofs;
+                    if val == 0 { val = 1; }
                     addr = addr.wrapping_add(val);
                     ofs_index = 0;
                     val = 0;
@@ -1655,7 +2703,7 @@ pub fn vm_write(split: &mut std::str::SplitWhitespace, vmproc: &mut dyn VMAccess
                     val >>= ofs;
                     if val == 0 { val = 1; }
                     while val > 0 {
-                        vmproc.write_priv(addr, 0);
+                        user.write_priv(core_id, addr, 0);
                         addr = addr.wrapping_add(1);
                         val -= 1;
                     }
@@ -1669,7 +2717,7 @@ pub fn vm_write(split: &mut std::str::SplitWhitespace, vmproc: &mut dyn VMAccess
                     val >>= ofs;
                     if val == 0 { val = 1; }
                     while val > 0 {
-                        vmproc.write_priv(addr, last_written);
+                        user.write_priv(core_id, addr, last_written);
                         addr = addr.wrapping_add(1);
                         val -= 1;
                     }
@@ -1682,7 +2730,7 @@ pub fn vm_write(split: &mut std::str::SplitWhitespace, vmproc: &mut dyn VMAccess
                     let ofs = unorder[ofs_index as usize];
                     val >>= ofs;
                     last_written = val;
-                    vmproc.write_priv(addr, val);
+                    user.write_priv(core_id, addr, val);
                     addr = addr.wrapping_add(1);
                     ofs_index = 0;
                     val = 0;
@@ -1691,7 +2739,7 @@ pub fn vm_write(split: &mut std::str::SplitWhitespace, vmproc: &mut dyn VMAccess
                 // left align and write current value
                 'ᚲ' => {
                     last_written = val;
-                    vmproc.write_priv(addr, val);
+                    user.write_priv(core_id, addr, val);
                     addr = addr.wrapping_add(1);
                     ofs_index = 0;
                     val = 0;
@@ -1712,16 +2760,16 @@ pub fn vm_write(split: &mut std::str::SplitWhitespace, vmproc: &mut dyn VMAccess
             }
             if ofs_index >= 4 {
                 last_written = val;
-                vmproc.write_priv(addr, val);
+                user.write_priv(core_id, addr, val);
                 val = 0;
-                addr += 1;
+                addr = addr.wrapping_add(1);
                 ofs_index = 0;
             }
         }
         if command_break { break }
     }
     if ofs_index > 0 {
-        vmproc.write_priv(addr, val);
+        user.write_priv(core_id, addr, val);
     }
 }
 
@@ -1756,7 +2804,7 @@ mod tests {
         assert_eq!(y, 0xf8ff);
     }
     #[test]
-    fn ins_parse() -> anyhow::Result<()> {
+    fn ins_parse() -> Result<(), ()> {
         assert_eq!(Opcode::parse(0x3214), Opcode::Move(RegIndex::C2, RegIndex::C3, 1));
         assert_eq!(Opcode::parse(0x3215), Opcode::Swizzle(RegIndex::C3, Swizzle::Y, Swizzle::X, Swizzle::Z, Swizzle::X));
         assert_eq!(Opcode::parse(0x3206), Opcode::Load(RegIndex::C2, RegIndex::C3, 3));
@@ -1789,7 +2837,7 @@ mod tests {
             vm.memory[index + offset].0 = value;
         }
     }
-    fn vm_wait_run(vm: &mut SimulationVM) -> (&[(u16, u16); MEM_SHARED_SIZE_U], &Box<VMProc>) {
+    fn vm_wait_run(vm: &mut SimulationVM) -> (&[(u16, u16); MEM_SHARED_SIZE_U], &Box<WaveProc>) {
         vm.user_run(0);
         let mut t = 0;
         while t < 10000 {
@@ -1802,14 +2850,15 @@ mod tests {
         assert!(!u.proc.is_running);
         (&vm.memory, &u.proc)
     }
+
     fn vm_setup(to_write: &[u16], to_code: &[u16]) -> Box<SimulationVM> {
         let mut vm = SimulationVM::new();
         let user = vm.user_new(0);
         for (index, &value) in to_write.iter().enumerate() {
-            user.proc.write_priv(index as u16, value);
+            user.write_priv(0, index as u16, value);
         }
         for (index, &value) in to_code.iter().enumerate() {
-            user.proc.write_priv(0x40 + index as u16, value);
+            user.write_priv(0, 0x40 + index as u16, value);
         }
         vm
     }
@@ -1917,7 +2966,7 @@ mod tests {
             0x8206, // Load [c2], r0  move priv ins to r0 via cross memory load
                     // r0 should be to_code[0..4]
             0xf006, // Load [c0], ri  move c0 to r7 via cross memory load
-                    // r7 should be 1,1,1,1 after halt
+                    // r7 should be 0,1,1,1 after halt
         ];
         vm_set_shared(&mut vm, to_shared, 0);
         let (_, proc) = vm_wait_run(&mut vm);
@@ -1930,12 +2979,12 @@ mod tests {
         // r5 should be to_shared[0..4]
         // r6 should be 4,4,4,4
         // r0 should be to_code[0..4]
-        // r7 should be 1,1,1,1 after halt
+        // r7 should be 0,1,1,1 pointing at the halt
         assert_eq!(reg[1], VMRegister{x:0, y:1, z:1, w:1});
         assert_eq!(reg[2], VMRegister{x:4, y:4, z:4, w:4});
         assert_eq!(reg[3], VMRegister{x:to_code[0], y:to_code[1], z:to_code[2], w:to_code[3]});
         assert_eq!(reg[4], VMRegister{x:to_shared[0], y:to_shared[1], z:to_shared[2], w:to_shared[3]});
-        assert_eq!(    pc, VMRegister{x:1, y:1, z:1, w:1});
+        assert_eq!(    pc, VMRegister{x:0, y:1, z:1, w:1});
         assert_eq!(reg[6], VMRegister{x:4, y:4, z:4, w:4});
         assert_eq!(reg[0], VMRegister{x:to_code[0], y:to_code[1], z:to_code[2], w:to_code[3]});
         assert_eq!(reg[5], VMRegister{x:to_shared[0], y:to_shared[1], z:to_shared[2], w:to_shared[3]});
@@ -2144,8 +3193,8 @@ mod tests {
             0x0000, // 0x5c Halt
         ];
         let mut vm = vm_setup(to_write, to_code);
-        let (vmm, proc) = vm_wait_run(&mut vm);
-        assert!(proc.ins_ptr.x >= MEM_PRIV_NV_START + to_code.len() as u16);
+        let (_, proc) = vm_wait_run(&mut vm);
+        assert!(proc.ins_ptr.x + 1 >= MEM_PRIV_NV_START + to_code.len() as u16);
         assert_eq!(proc.ins_ptr, VMRegister{ x: proc.ins_ptr.x, y:0, z:0, w:0 });
         assert_eq!(proc.reg[0], VMRegister{ x: 0xeeee, y:1, z:1, w:1 });
         assert_eq!(proc.reg[1], VMRegister{ x: 0xeeee, y:0xeeee, z:1, w:1 });
@@ -2178,8 +3227,8 @@ mod tests {
             0x0000, // Halt
         ];
         let mut vm = vm_setup(to_write, to_code);
-        let (vmm, proc) = vm_wait_run(&mut vm);
-        assert!(proc.ins_ptr.x >= MEM_PRIV_NV_START + to_code.len() as u16);
+        let (_, proc) = vm_wait_run(&mut vm);
+        assert!(proc.ins_ptr.x + 1 >= MEM_PRIV_NV_START + to_code.len() as u16);
         assert_eq!(proc.ins_ptr, VMRegister{
             x: proc.ins_ptr.x, // wherever PC ended up
             y:to_write[1]+3,
@@ -2191,13 +3240,130 @@ mod tests {
         assert_eq!(proc.reg[2], VMRegister{ x: 0xe300, y:0x11, z:0x30, w:0 });
         assert_eq!(proc.reg[3], VMRegister{ x: 0xe400, y:0x12, z:0x31, w:0x40 });
     }
+    #[test]
+    fn test_shr() {
+        let to_write = &[
+            0xffff, 0,0,0,
+            0xff,0xff,0xff,0xff,
+        ];
+        let to_code = &[
+            0x8004, // Move.xyzw R0, C0
+            0x810A, // shift
+            0x8004, // Move.xyzw R0, C0
+            0x811A, // shift
+            0x8004, // Move.xyzw R0, C0
+            0x812A, // shift
+            0x8004, // Move.xyzw R0, C0
+            0x813A, // rotate
+            0x8004, // Move.xyzw R0, C0
+            0x810b, // shift
+            0x8004, // Move.xyzw R0, C0
+            0x811b, // shift
+            0x8004, // Move.xyzw R0, C0
+            0x812b, // shift
+            0x8004, // Move.xyzw R0, C0
+            0x813b, // rotate
+                    // use litterals
+            0x8004, // Move.xyzw R0, C0
+            0x8f8A, // shift
+            0x8004, // Move.xyzw R0, C0
+            0x8f9A, // shift
+            0x8004, // Move.xyzw R0, C0
+            0x8faA, // shift
+            0x8004, // Move.xyzw R0, C0
+            0x8fbA, // rotate
+            0x8004, // Move.xyzw R0, C0
+            0x8f8b, // shift
+            0x8004, // Move.xyzw R0, C0
+            0x8f9b, // shift
+            0x8004, // Move.xyzw R0, C0
+            0x8fab, // shift
+            0x8004, // Move.xyzw R0, C0
+            0x8fbb, // rotate
+        ];
+        let mut vm = vm_setup(to_write, to_code);
+        let (_, _) = vm_wait_run(&mut vm);
+    }
+    #[test]
+    fn test_nav_module_fixed_target() {
+        let to_write = &[ 0 ];
+        let to_code = &[ 0 ];
+        let mut vm = vm_setup(to_write, to_code);
+        let user = vm.make_user(0);
+        user.ship.phy.pos = Point2::new(90.0f32, 90.0f32);
+        user.ship.phy.vel = Point2::default();
+        user.ship.phy.spin = 0.0;
+        user.ship.phy.heading = 0.0;
+        user.ship.nav.target_select = 0;
+        //user.ship.nav.target_screen_x = 130;
+        //user.ship.nav.target_screen_y = 50;
+        user.ship.nav.target_screen_x = 90 ;//+ 40;
+        user.ship.nav.target_screen_y = 90 - 40;
+        let points = [
+            (0, -40), (40, -40), (40, 0), (40i16, 40i16),
+            (0, 40), (-40, 40), (-40, 0), (-40, -40)
+        ];
+        let headings = [0.0, 0.125, 0.250, 0.375, 0.500, 0.625, 0.750, 0.875, ];
+        let exp_rel_heading_to = [
+            0x0000, 0x7000, 0x6000, 0x5000,
+            0x4000, 0x3000, 0x2000, 0x1000];
+        let exp_rel_heading_fro = [
+            0x4000, 0x3000, 0x2000, 0x1000,
+            0x0000, 0x7000, 0x6000, 0x5000];
+        let exp_abs_heading_to = [
+            0x0000, 0x1000, 0x2000, 0x3000,
+            0x4000, 0x5000, 0x6000, 0x7000];
+        let exp_abs_heading_fro = [
+            0x4000, 0x5000, 0x6000, 0x7000,
+            0x0000, 0x1000, 0x2000, 0x3000];
+        let mut rel_heading_to = [0; 8];
+        let mut rel_heading_fro = [0; 8];
+        let mut abs_heading_to = [0; 8];
+        let mut compass = [0; 8];
+        let mut abs_heading_fro = [0; 8];
+        let mut rel_points = [(0,0); 8];
+        for (index, &heading) in headings.iter().enumerate() {
+            let user = vm.make_user(0);
+            user.ship.phy.heading = heading;
+            vm_wait_run(&mut vm);
+            let user = vm.make_user(0);
+            rel_heading_to[index] =
+                user.ship.nav.target_rel_heading_to as i16;
+            rel_heading_fro[index] =
+                user.ship.nav.target_rel_heading_fro as i16;
+            rel_points[index] = (
+                user.ship.nav.target_rel_dist_x as i16,
+                user.ship.nav.target_rel_dist_y as i16);
+            compass[index] = user.ship.flight.current_compass as i16;
+        }
+        for (index, &(point_x, point_y)) in points.iter().enumerate() {
+            let user = vm.make_user(0);
+            user.ship.phy.heading = 0.25;
+            user.ship.nav.target_screen_x = (90 + point_x) as u16;
+            user.ship.nav.target_screen_y = (90 + point_y) as u16;
+            vm_wait_run(&mut vm);
+            let user = vm.make_user(0);
+            abs_heading_to[index] =
+                user.ship.nav.target_abs_heading_to as i16;
+            abs_heading_fro[index] =
+                user.ship.nav.target_abs_heading_fro as i16;
+        }
+        let user = vm.make_user(0);
+        assert_eq!(user.ship.nav.current_ship_x, 90);
+        assert_eq!(user.ship.nav.current_ship_y, 90);
+        assert_eq!(rel_heading_to, exp_rel_heading_to, "{:04x?}", rel_heading_to);
+        assert_eq!(rel_heading_fro, exp_rel_heading_fro, "{:04x?}", rel_heading_fro);
+        assert_eq!(abs_heading_to, exp_abs_heading_to, "{:04x?}", abs_heading_to);
+        assert_eq!(compass, exp_abs_heading_to, "{:04x?}", abs_heading_to);
+        assert_eq!(abs_heading_fro, exp_abs_heading_fro, "{:04x?}", abs_heading_fro);
+    }
 
     struct TestVM {
         expectations: Vec<Option<u16>>,
     }
     impl VMAccessPriv for TestVM {
-        fn read_priv(&self, _: u16) -> u16 { 0 }
-        fn write_priv(&mut self, addr: u16, value: u16) {
+        fn read_priv(&self, _: u8, _: u16) -> u16 { 0 }
+        fn write_priv(&mut self, _: u8, addr: u16, value: u16) {
             let expect_value = self.expectations.get(addr as usize).unwrap_or(&None);
             assert_eq!((addr, expect_value), (addr, &Some(value)));
         }
@@ -2206,7 +3372,7 @@ mod tests {
     fn test_write_run(test_string: &str, exp: Vec<Option<u16>>) {
         let mut vm = TestVM{expectations: exp};
         let mut split = test_string.split_whitespace();
-        vm_write(&mut split, &mut vm, 0);
+        vm_write(&mut split, &mut vm, 0, 0);
     }
     #[test]
     fn test_write_simple() {
@@ -2270,6 +3436,16 @@ mod tests {
         ]);
     }
     #[test]
+    fn the_rem_operator_is_really_evil() {
+        assert!(evil_point_wrapping_diff_function(
+                Point2::new(10.0, 10.0), Point2::new(1900.0, 1000.0)).length()
+            < evil_point_wrapping_diff_function(
+                Point2::new(10.0, 10.0), Point2::new(1000.0, 500.0)).length());
+        assert!(
+            evil_point_wrapping_diff_function(Point2::new(1900.0, 1000.0), Point2::new(10.0, 10.0)).length()
+            < evil_point_wrapping_diff_function(Point2::new(1000.0, 500.0), Point2::new(10.0, 10.0)).length());
+    }
+    #[test]
     fn test_write_runic_short_l() {
         // left align and write current value
         test_write_run("12ᚲ3400", vec![Some(0x1200), Some(0x3400)]);
@@ -2296,9 +3472,52 @@ mod tests {
         reflected.memory_invalidate();
         for (k, lhs) in state.users.iter() {
             let rhs = reflected.users.get(k).expect("user must exist after deserialization");
-            assert_eq!(&lhs.proc, &rhs.proc);
+            let WaveProc {
+                cval,
+                reg,
+                ins_ptr,
+                priv_mem,
+                sleep_for,
+                lval,
+                rval,
+                defer,
+                core_id,
+                current_ins_addr,
+                is_running,
+                save_ri,
+                save_except,
+                bank1_select,
+                protect,
+                mod_selects,
+                con_store
+            } = lhs.proc.as_ref();
+            let rproc = rhs.proc.as_ref();
+            assert_eq!(cval,             &rproc.cval);
+            assert_eq!(reg,              &rproc.reg);
+            assert_eq!(ins_ptr,          &rproc.ins_ptr);
+            assert_eq!(priv_mem,         &rproc.priv_mem);
+            assert_eq!(sleep_for,        &rproc.sleep_for);
+            assert_eq!(lval,             &rproc.lval);
+            assert_eq!(rval,             &rproc.rval);
+            assert_eq!(defer,            &rproc.defer);
+            assert_eq!(core_id,          &rproc.core_id);
+            assert_eq!(current_ins_addr, &rproc.current_ins_addr);
+            assert_eq!(is_running,       &rproc.is_running);
+            assert_eq!(save_ri,          &rproc.save_ri);
+            assert_eq!(save_except,      &rproc.save_except);
+            assert_eq!(bank1_select,     &rproc.bank1_select);
+            assert_eq!(protect,          &rproc.protect);
+            assert_eq!(mod_selects,      &rproc.mod_selects);
+            assert_eq!(con_store,        &rproc.con_store);
             assert_eq!(&lhs.agent, &rhs.agent);
-            assert_eq!(&lhs.context, &rhs.context);
+            assert_eq!(&lhs.ship.phy, &rhs.ship.phy);
+            assert_eq!(&lhs.ship.nav, &rhs.ship.nav);
+            assert_eq!(&lhs.ship.flight, &rhs.ship.flight);
+            assert_eq!(&lhs.ship, &rhs.ship);
+            assert_eq!(&lhs.user_login, &rhs.user_login);
+            assert_eq!(&lhs.user_name, &rhs.user_name);
+            assert_eq!(&lhs.user_color, &rhs.user_color);
+            assert_eq!(&lhs.user_color_loaded, &rhs.user_color_loaded);
         }
         assert_eq!(&state.memory, &reflected.memory);
     }
@@ -2306,7 +3525,8 @@ mod tests {
     fn persist_vm() {
         let mut users = HashMap::new();
         users.insert(9230529035839, Box::new(VMUser{
-            proc: Box::new(VMProc {
+            eid: 1,
+            proc: Box::new(WaveProc {
                 cval: [VMRegister{x:342, y: 92, z: 1000, w: 32905}; 8],
                 reg: [VMRegister{x:2, y: 1, z: 3, w: 6}; 7],
                 lval: VMRegister{x:342, y: 92, z: 1000, w: 32905},
@@ -2316,26 +3536,30 @@ mod tests {
                 defer: Some(DeferredOp::DelayLoad(0x32, RegIndex::R4)),
                 priv_mem: [0; MEM_PRIV_NV_SIZE],
                 is_running: true,
-                bank_select: 1,
-                current_ins: 0,
+                bank1_select: 1,
                 current_ins_addr: 0,
-                except_addr: 0x80,
+                save_except: VMRegister{x:343, y: 93, z: 1002, w: 32906},
+                save_ri: VMRegister{x: 1015, y: 235, z: 2338, w: 0xe3bc},
+                core_id: 1,
+                con_store: VMConsts::default(),
+                mod_selects: default_module_selects(),
                 breakpoints: vec![0x40, 0x50],
                 breakpoint_hit: None,
                 breakpoint_skip_once: false,
                 protect: VMProtections {
-                    c_load: true,
-                    bank: true,
-                    ex_addr: true,
+                    core_control: true,
+                    reg_saves: true,
                     exec_sleep: true,
-                    exec_halt: true,
+                    exec_halt_inval: true,
+                    in_pma: false,
                     in_shared: false,
                     in_nta: false,
-                    from_nta: MemoryProtect::ReadOnly,
-                    from_shared: MemoryProtect::AccessException,
+                    pma_from_nta: MemoryProtect::ReadOnly,
+                    pma_from_sma: MemoryProtect::AccessException,
+                    nta_from_sma: MemoryProtect::AccessException,
                 },
             }),
-            agent: Box::new(VMProc {
+            agent: Box::new(WaveProc {
                 cval: [VMRegister{x:342, y: 92, z: 1000, w: 32905}; 8],
                 reg: [VMRegister{x:2, y: 1, z: 3, w: 6}; 7],
                 lval: VMRegister{x:342, y: 92, z: 1000, w: 32905},
@@ -2345,39 +3569,41 @@ mod tests {
                 defer: Some(DeferredOp::DelayLoad(0x32, RegIndex::R4)),
                 priv_mem: [0; MEM_PRIV_NV_SIZE],
                 is_running: true,
-                bank_select: 1,
-                except_addr: 0x90,
-                current_ins: 0,
+                bank1_select: 1,
                 current_ins_addr: 0,
+                save_except: VMRegister{x:344, y: 94, z: 1003, w: 32907},
+                save_ri: VMRegister{x: 1016, y: 236, z: 2339, w: 0xe3bd},
+                core_id: 2,
+                con_store: VMConsts::default(),
+                mod_selects: default_module_selects(),
                 breakpoints: Vec::new(),
                 breakpoint_hit: None,
                 breakpoint_skip_once: false,
                 protect: VMProtections {
-                    c_load: true,
-                    bank: true,
-                    ex_addr: true,
+                    core_control: true,
+                    reg_saves: true,
                     exec_sleep: true,
-                    exec_halt: true,
-                    in_shared: true,
+                    exec_halt_inval: true,
+                    in_pma: false,
+                    in_shared: false,
                     in_nta: false,
-                    from_nta: MemoryProtect::ReadOnly,
-                    from_shared: MemoryProtect::AccessException,
+                    pma_from_nta: MemoryProtect::ReadOnly,
+                    pma_from_sma: MemoryProtect::AccessException,
+                    nta_from_sma: MemoryProtect::AccessException,
                 },
             }),
-            context: VMUserContext {
-                ship: VMShip::default(),
-                user_color_loaded: true,
-                user_color: 0xcccccc,
-                user_name: String::from("Test"),
-                user_login: String::from("test"),
-                mod_selects: [1,2,3,4,5,6,7],
-                t0: VMThreadContext { status: 1, exc: 2, ins: 2, pc: 3, bank: 4, ..Default::default() },
-                t1: VMThreadContext { status: 1, exc: 2, ins: 2, pc: 4, bank: 7, ..Default::default() },
-                ..Default::default()
-            }
+            ship: Ship::default(),
+            user_color_loaded: true,
+            user_color: 0xcccccc,
+            user_name: String::from("Test"),
+            user_login: String::from("test"),
+            ..Default::default()
         }));
         let mut state = SimulationVM {
             users, processes: VecDeque::new(),
+            collision_events: VecDeque::new(),
+            collision_event: true,
+            collision_entities: Vec::new(),
             memory: [(4, 4); MEM_SHARED_SIZE_U]
         };
         state.memory_invalidate();
