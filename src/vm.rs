@@ -2500,15 +2500,14 @@ impl SimulationVM {
                     let mut still_running = false;
                     let mut ctx = Cycle {
                         vm: self,
-                            Err(VMError::Breakpoint) => { user_ref.proc.is_running = false; false }
                         user: user_proc,
                     };
                     for proc in procs.iter_mut() {
                         if proc.is_running {
                             match proc.cycle(&mut ctx) {
                                 Ok(()) => {}
-                                Err(VMError::Breakpoint) => { user_ref.agent.is_running = false; false }
-                            Err(_) => { proc.is_running = false; }
+                                Err(VMError::Breakpoint) => { proc.is_running = false; }
+                                Err(_) => { proc.is_running = false; }
                             }
                         }
                     }
@@ -3489,7 +3488,8 @@ mod tests {
                 bank1_select,
                 protect,
                 mod_selects,
-                con_store
+                con_store,
+                ..
             } = lhs.proc.as_ref();
             let rproc = rhs.proc.as_ref();
             assert_eq!(cval,             &rproc.cval);
