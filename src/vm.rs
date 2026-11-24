@@ -1270,10 +1270,10 @@ pub struct NavModule {
     pub target_screen_y: u16,
     pub target_screen_z: u16, // just storage
     pub target_screen_w: u16, // just storage
-    pub target_select: u16, // done: [0] TODO: [1 2 N>2]
-    pub target_id_1: u16, // TODO
-    pub target_id_2: u16, // TODO
-    pub target_id_3: u16, // TODO
+    pub target_select: u16, // 0: fixed point, 1: beacon (not simulated), 2: nearest, >2: signature ID
+    pub target_id_1: u16, // signature type marker (1 for ships)
+    pub target_id_2: u16, // EID low word
+    pub target_id_3: u16, // EID high word
     #[serde(skip)]
     pub target_rel_dist_x: u16,
     #[serde(skip)]
@@ -1290,6 +1290,52 @@ pub struct NavModule {
     pub target_rel_heading_to: u16,
     #[serde(skip)]
     pub target_rel_heading_fro: u16,
+}
+
+impl NavModule {
+    fn clear_target_data(&mut self) {
+        self.target_rel_dist_x = 0;
+        self.target_rel_dist_y = 0;
+        self.target_rel_vel_x = 0;
+        self.target_rel_vel_y = 0;
+        self.target_abs_heading_to = 0;
+        self.target_abs_heading_fro = 0;
+        self.target_rel_heading_to = 0;
+        self.target_rel_heading_fro = 0;
+    }
+
+    fn update_target_data(
+        &mut self,
+        target_point: Point2,
+        target_velocity: Point2,
+        own_velocity: Point2,
+        rot_x: Point2,
+        rot_y: Point2,
+    ) {
+        let rel_target_point = Point2::new(target_point.dot(rot_x), target_point.dot(rot_y));
+        let rel_target_velocity = target_velocity - own_velocity;
+        const NOT_QUITE_RADIANS_ANYMORE: f32 = f32::consts::TAU.recip();
+        let rel_heading =
+            rel_target_point.x.atan2(-rel_target_point.y) * NOT_QUITE_RADIANS_ANYMORE;
+        let abs_heading = target_point.x.atan2(target_point.y) * NOT_QUITE_RADIANS_ANYMORE;
+        let i_rel_heading = ((rel_heading * 32768.0).round() as i32 & 0x7fff) as u16;
+        let i_abs_heading = ((abs_heading * 32768.0).round() as i32 & 0x7fff) as u16;
+
+        self.target_rel_dist_x =
+            rel_target_point.x.round().clamp(-32768.0, 32767.0) as i16 as u16;
+        self.target_rel_dist_y =
+            rel_target_point.y.round().clamp(-32768.0, 32767.0) as i16 as u16;
+        self.target_rel_vel_x = (rel_target_velocity.dot(rot_x) * 256.0)
+            .round()
+            .clamp(-32768.0, 32767.0) as i16 as u16;
+        self.target_rel_vel_y = (rel_target_velocity.dot(rot_y) * 256.0)
+            .round()
+            .clamp(-32768.0, 32767.0) as i16 as u16;
+        self.target_rel_heading_to = 0x4000u16.wrapping_sub(i_rel_heading) & 0x7fff;
+        self.target_rel_heading_fro = i_rel_heading.wrapping_neg() & 0x7fff;
+        self.target_abs_heading_to = 0x4000u16.wrapping_sub(i_abs_heading) & 0x7fff;
+        self.target_abs_heading_fro = i_abs_heading.wrapping_neg() & 0x7fff;
+    }
 }
 impl Display for NavModule {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1327,6 +1373,10 @@ impl ModuleBank for NavModule {
             0x09 => { self.target_screen_y = value; },
             0x0a => { self.target_screen_z = value; },
             0x0b => { self.target_screen_w = value; },
+            0x0c => { self.target_select = value; },
+            0x0d => { self.target_id_1 = value; },
+            0x0e => { self.target_id_2 = value; },
+            0x0f => { self.target_id_3 = value; },
             _ => {}
         }
     }
@@ -1491,6 +1541,7 @@ pub struct NavEntry {
     dist: f32,
     eid: u32,
     pos: Point2,
+    vel: Point2,
     sine_norm: f32,
     cosine_norm: f32,
     r_cosine_norm: f32,
@@ -2309,31 +2360,24 @@ impl SimulationVM {
                     nav.target_screen_y as i16 as f32
                 );
                 let target_point = nav_target_screen - pos;
-                let rel_target_point = Point2::new(target_point.dot(rot_x), target_point.dot(rot_y));
-                const NOT_QUITE_RADIANS_ANYMORE: f32 = f32::consts::TAU.recip();
-                let rel_heading = (rel_target_point.x).atan2(-rel_target_point.y) * NOT_QUITE_RADIANS_ANYMORE;
-                let abs_heading = (target_point.x).atan2(target_point.y) * NOT_QUITE_RADIANS_ANYMORE;
-                let i_rel_heading = ((rel_heading * 32768.0).round() as i32 & 0x7fff) as u16;
-                let i_abs_heading = ((abs_heading * 32768.0).round() as i32 & 0x7fff) as u16;
-                (
-                    nav.target_rel_dist_x,
-                    nav.target_rel_dist_y,
-                    nav.target_rel_vel_x,
-                    nav.target_rel_vel_y,
-                    nav.target_rel_heading_to,
-                    nav.target_rel_heading_fro,
-                    nav.target_abs_heading_to,
-                    nav.target_abs_heading_fro,
-                ) = (
-                    rel_target_point.x.round().clamp(-32768.0, 32767.0) as i16 as u16,
-                    rel_target_point.y.round().clamp(-32768.0, 32767.0) as i16 as u16,
-                    (-rel_vel.x * 256.0).round().clamp(-32768.0, 32767.0) as i16 as u16,
-                    (-rel_vel.y * 256.0).round().clamp(-32768.0, 32767.0) as i16 as u16,
-                    0x4000u16.wrapping_sub(i_rel_heading) & 0x7fff,
-                    i_rel_heading.wrapping_neg() & 0x7fff,
-                    0x4000u16.wrapping_sub(i_abs_heading) & 0x7fff,
-                    i_abs_heading.wrapping_neg() & 0x7fff,
-                );
+                nav.update_target_data(target_point, Point2::default(), vel, rot_x, rot_y);
+            } else {
+                let target = match nav.target_select {
+                    2 => ship_near.first(),
+                    selector if selector > 2 => ship_near.iter().take(6).find(|entry| {
+                        nav.target_id_1 == 1
+                            && ((u32::from(nav.target_id_3) << 16)
+                                | u32::from(nav.target_id_2))
+                                == entry.eid
+                    }),
+                    _ => None,
+                };
+                if let Some(target) = target {
+                    let target_point = -evil_point_wrapping_diff_function(pos, target.pos);
+                    nav.update_target_data(target_point, target.vel, vel, rot_x, rot_y);
+                } else {
+                    nav.clear_target_data();
+                }
             }
             // todo: put vectors into the ship struct, instead of this
             phy.pos = pos;
@@ -2376,6 +2420,7 @@ impl SimulationVM {
                         dist,
                         eid: rhs_user.eid,
                         pos: rhs_pos,
+                        vel: rhs_vel,
                         sine_norm: lhs_ship.head_vec.crossed().dot(-l_diff),
                         cosine_norm: l_cosine,
                         r_cosine_norm: r_cosine,
@@ -2384,6 +2429,7 @@ impl SimulationVM {
                         dist,
                         eid: lhs_user.eid,
                         pos: lhs_pos,
+                        vel: lhs_vel,
                         sine_norm: rhs_ship.head_vec.crossed().dot(l_diff),
                         cosine_norm: r_cosine,
                         r_cosine_norm: l_cosine,
@@ -3355,6 +3401,86 @@ mod tests {
         assert_eq!(abs_heading_to, exp_abs_heading_to, "{:04x?}", abs_heading_to);
         assert_eq!(compass, exp_abs_heading_to, "{:04x?}", abs_heading_to);
         assert_eq!(abs_heading_fro, exp_abs_heading_fro, "{:04x?}", abs_heading_fro);
+    }
+
+    #[test]
+    fn test_nav_module_signature_targets() {
+        let mut vm = vm_setup(&[0], &[0]);
+        {
+            let own = vm.make_user(0);
+            own.eid = 1;
+            own.ship.phy.pos = Point2::new(100.0, 100.0);
+            own.ship.phy.vel = Point2::default();
+            own.ship.phy.heading = 0.0;
+            own.ship.phy.spin = 0.0;
+            own.ship.nav.target_select = 3;
+            own.ship.nav.target_id_1 = 1;
+            own.ship.nav.target_id_2 = 0x3456;
+            own.ship.nav.target_id_3 = 0x0012;
+        }
+        {
+            let target = vm.make_user(1);
+            target.eid = 0x0012_3456;
+            target.ship.phy.pos = Point2::new(200.0, 100.0);
+            target.ship.phy.vel = Point2::new(2.0, 1.0);
+            target.ship.phy.heading = 0.0;
+            target.ship.phy.spin = 0.0;
+        }
+        {
+            let nearest = vm.make_user(2);
+            nearest.eid = 0x0000_1001;
+            nearest.ship.phy.pos = Point2::new(130.0, 100.0);
+            nearest.ship.phy.heading = 0.0;
+            nearest.ship.phy.spin = 0.0;
+        }
+
+        vm_wait_run(&mut vm);
+        vm.tick(40);
+        let nav = &vm.find_user(0).unwrap().ship.nav;
+        assert_eq!(
+            (nav.target_rel_dist_x as i16, nav.target_rel_dist_y as i16),
+            (100, 0)
+        );
+        assert_eq!(
+            (nav.target_rel_vel_x as i16, nav.target_rel_vel_y as i16),
+            (512, -256)
+        );
+        for (actual, expected) in [
+            (nav.target_abs_heading_to, 0x2000),
+            (nav.target_abs_heading_fro, 0x6000),
+            (nav.target_rel_heading_to, 0x2000),
+            (nav.target_rel_heading_fro, 0x6000),
+        ] {
+            assert!(actual.abs_diff(expected) <= 1);
+        }
+
+        vm.make_user(0).ship.nav.target_select = 2;
+        vm.tick(40);
+        let own = vm.find_user(0).unwrap();
+        let nav = &own.ship.nav;
+        let nearest_radar_distance = own.ship.rad.scans[0].0 as f32;
+        let nav_distance = Point2::new(
+            nav.target_rel_dist_x as i16 as f32,
+            nav.target_rel_dist_y as i16 as f32,
+        )
+        .length();
+        assert!((nav_distance - nearest_radar_distance).abs() < 2.0);
+
+        {
+            let nav = &mut vm.make_user(0).ship.nav;
+            nav.target_select = 3;
+            nav.target_id_2 = 0xffff;
+        }
+        vm.tick(40);
+        let nav = &vm.find_user(0).unwrap().ship.nav;
+        assert_eq!(
+            (nav.target_rel_dist_x, nav.target_rel_dist_y),
+            (0, 0)
+        );
+        assert_eq!(
+            (nav.target_rel_vel_x, nav.target_rel_vel_y),
+            (0, 0)
+        );
     }
 
     struct TestVM {
