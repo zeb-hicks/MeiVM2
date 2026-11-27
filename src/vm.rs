@@ -1247,8 +1247,8 @@ impl Display for FlightModule {
             )
     }
 }
-impl ModuleBank for FlightModule {
-    fn read_bank(&mut self, _: &mut Cycle, offset: u8) -> u16 {
+impl InspectModuleBank for FlightModule {
+    fn inspect_bank(&self, offset: u8) -> u16 {
         match offset {
             0 => 1, 1 => 0x4000,
             0x4 => self.req_vel_x,
@@ -1271,6 +1271,9 @@ impl ModuleBank for FlightModule {
             _ => 0
         }
     }
+}
+impl ModuleBank for FlightModule {
+    fn read_bank(&mut self, _: &mut Cycle, offset: u8) -> u16 { self.inspect_bank(offset) }
     fn write_bank(&mut self, _: &mut Cycle, offset: u8, value: u16) {
         match offset {
             0x04 => { self.req_vel_x = value; },
@@ -1375,8 +1378,8 @@ impl Display for NavModule {
         write!(f, "<TODO NAV>")
     }
 }
-impl ModuleBank for NavModule {
-    fn read_bank(&mut self, _: &mut Cycle, offset: u8) -> u16 {
+impl InspectModuleBank for NavModule {
+    fn inspect_bank(&self, offset: u8) -> u16 {
         match offset {
             0 => 1, 1 => 0x4050,
             0x4 => self.current_ship_x,
@@ -1400,6 +1403,9 @@ impl ModuleBank for NavModule {
             _ => 0
         }
     }
+}
+impl ModuleBank for NavModule {
+    fn read_bank(&mut self, _: &mut Cycle, offset: u8) -> u16 { self.inspect_bank(offset) }
     fn write_bank(&mut self, _: &mut Cycle, offset: u8, value: u16) {
         match offset {
             0x08 => { self.target_screen_x = value; },
@@ -1429,8 +1435,8 @@ impl Display for RadModule {
         write!(f, "<TODO RAD>")
     }
 }
-impl ModuleBank for RadModule {
-    fn read_bank(&mut self, _: &mut Cycle, offset: u8) -> u16 {
+impl InspectModuleBank for RadModule {
+    fn inspect_bank(&self, offset: u8) -> u16 {
         match offset {
             0 => 1, 1 => 0x4040,
             0x7 => self.number_scan_returns,
@@ -1466,6 +1472,9 @@ impl ModuleBank for RadModule {
             _ => 0
         }
     }
+}
+impl ModuleBank for RadModule {
+    fn read_bank(&mut self, _: &mut Cycle, offset: u8) -> u16 { self.inspect_bank(offset) }
     fn write_bank(&mut self, _: &mut Cycle, offset: u8, value: u16) {
         match offset {
             _ => {}
@@ -1706,15 +1715,21 @@ pub trait ModuleBank {
     fn write_bank(&mut self, ctx: &mut Cycle, offset: u8, value: u16);
 }
 
+trait InspectModuleBank {
+    fn inspect_bank(&self, offset: u8) -> u16;
+}
+
 #[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct VMConsts {
     pub mem: [u16; 8*4],
 }
-impl ModuleBank for VMConsts {
-    fn read_bank(&mut self, _: &mut Cycle, offset: u8) -> u16 {
+impl InspectModuleBank for VMConsts {
+    fn inspect_bank(&self, offset: u8) -> u16 {
         self.mem.get(offset as usize).map_or(0, |&v| v)
     }
-
+}
+impl ModuleBank for VMConsts {
+    fn read_bank(&mut self, _: &mut Cycle, offset: u8) -> u16 { self.inspect_bank(offset) }
     fn write_bank(&mut self, _: &mut Cycle, offset: u8, value: u16) {
         if let Some(slot) = self.mem.get_mut(offset as usize) {
             *slot = value;
@@ -1727,8 +1742,8 @@ impl ModuleBank for VMConsts {
 pub struct VMThreadContext {
 }
 
-impl ModuleBank for WaveProc {
-    fn read_bank(&mut self, _: &mut Cycle, offset: u8) -> u16 {
+impl InspectModuleBank for WaveProc {
+    fn inspect_bank(&self, offset: u8) -> u16 {
         match offset {
             0x0 => (if self.is_running {1} else {0}
                 | if self.sleep_for > 0 {1<<1} else {0}),
@@ -1755,6 +1770,9 @@ impl ModuleBank for WaveProc {
         }
     }
 
+}
+impl ModuleBank for WaveProc {
+    fn read_bank(&mut self, _: &mut Cycle, offset: u8) -> u16 { self.inspect_bank(offset) }
     fn write_bank(&mut self, ctx: &mut Cycle, offset: u8, value: u16) {
         let reg_enable = !self.protect.reg_saves || !self.is_running;
         match offset {
@@ -1811,6 +1829,19 @@ enum IOModule {
     Module(u16),
 }
 
+fn decode_io(proc: &WaveProc, addr: u16) -> Option<(IOModule, u8)> {
+    if addr >= 0x100 {
+        return None;
+    }
+    let slot = (addr / 0x20) as usize;
+    let module = if slot == 0 {
+        IOModule::Thread
+    } else {
+        IOModule::Module(proc.mod_selects[slot - 1])
+    };
+    Some((module, (addr % 0x20) as u8))
+}
+
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 pub struct VMUser {
     #[serde(default)]
@@ -1863,17 +1894,7 @@ impl VMUser {
         println!("Nav: {}", self.ship.nav);
     }
     fn io_decode<'p>(&'p mut self, proc: &'p mut WaveProc, addr: u16) -> Option<(&'p mut dyn ModuleBank, u8)> {
-        let (io, offset) = match addr {
-            0x00..0x20 => (IOModule::Thread, addr as u8),
-            0x20..0x40 => (IOModule::Module(proc.mod_selects[0]), (addr - 0x20) as u8),
-            0x40..0x60 => (IOModule::Module(proc.mod_selects[1]), (addr - 0x40) as u8),
-            0x60..0x80 => (IOModule::Module(proc.mod_selects[2]), (addr - 0x60) as u8),
-            0x80..0xa0 => (IOModule::Module(proc.mod_selects[3]), (addr - 0x80) as u8),
-            0xa0..0xc0 => (IOModule::Module(proc.mod_selects[4]), (addr - 0xa0) as u8),
-            0xc0..0xe0 => (IOModule::Module(proc.mod_selects[5]), (addr - 0xc0) as u8),
-            0xe0..0x100 => (IOModule::Module(proc.mod_selects[6]), (addr - 0xe0) as u8),
-            _ => return None,
-        };
+        let (io, offset) = decode_io(proc, addr)?;
         Some((match io {
             IOModule::Thread => proc,
             IOModule::Module(0x0001) => self.proc.as_mut(),
@@ -1885,6 +1906,29 @@ impl VMUser {
             IOModule::Module(0x4050) => &mut self.ship.nav,
             IOModule::Module(_) => return None,
         }, offset))
+    }
+
+    /// Inspect a core's I/O address without ticking, allocating, or mutating the VM.
+    /// Unmapped module slots read as zero, just as they do during execution.
+    pub fn inspect_io(&self, core_id: u8, addr: u16) -> Option<u16> {
+        let proc = match core_id {
+            0 => self.proc.as_ref(),
+            1 => self.agent.as_ref(),
+            _ => return None,
+        };
+        let (module, offset) = decode_io(proc, addr.checked_sub(MEM_PRIV_IO_START)?)?;
+        let bank: &dyn InspectModuleBank = match module {
+            IOModule::Thread => proc,
+            IOModule::Module(0x0001) => self.proc.as_ref(),
+            IOModule::Module(0x0002) => self.agent.as_ref(),
+            IOModule::Module(0x1001) => &self.proc.con_store,
+            IOModule::Module(0x1002) => &self.agent.con_store,
+            IOModule::Module(0x4000) => &self.ship.flight,
+            IOModule::Module(0x4040) => &self.ship.rad,
+            IOModule::Module(0x4050) => &self.ship.nav,
+            IOModule::Module(_) => return Some(0),
+        };
+        Some(bank.inspect_bank(offset))
     }
 }
 
@@ -2863,6 +2907,28 @@ pub fn vm_write(split: &mut std::str::SplitWhitespace, user: &mut dyn VMAccessPr
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn inspect_io_matches_execution_reads_for_dynamic_modules() {
+        let mut vm = SimulationVM::new();
+        let mut user = VMUser::default();
+        let mut proc = WaveProc::new(0);
+        for module in [0x0001, 0x0002, 0x1001, 0x1002, 0x4000, 0x4040, 0x4050, 0xffff] {
+            proc.mod_selects[0] = module;
+            user.proc.mod_selects[0] = module;
+            for offset in 0..0x40 {
+                let expected = user.inspect_io(0, MEM_PRIV_IO_START + offset).unwrap();
+                let mut ctx = Cycle { vm: &mut vm, user: &raw mut user };
+                let actual = match user.io_decode(&mut proc, offset) {
+                    Some((bank, offset)) => bank.read_bank(&mut ctx, offset),
+                    None => 0,
+                };
+                assert_eq!(expected, actual, "module {module:04x}, offset {offset:02x}");
+            }
+        }
+        assert_eq!(user.inspect_io(2, MEM_PRIV_IO_START), None);
+        assert_eq!(user.inspect_io(0, MEM_PRIV_IO_END), None);
+    }
+
     #[test]
     fn saturates() {
         let a: u8 = 0x60u8;
