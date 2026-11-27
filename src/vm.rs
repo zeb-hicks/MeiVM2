@@ -214,6 +214,8 @@ pub struct WaveProc {
     #[serde(default)]
     pub current_ins_addr: u16,
     #[serde(default)]
+    pub current_ins_bank: u16,
+    #[serde(default)]
     pub is_running: bool,
     #[serde(default)]
     pub save_ri: VMRegister,
@@ -230,7 +232,11 @@ pub struct WaveProc {
     #[serde(default)]
     pub breakpoints: Vec<u16>,
     #[serde(default)]
+    pub bank_breakpoints: Vec<(u16, u16)>,
+    #[serde(default)]
     breakpoint_hit: Option<u16>,
+    #[serde(default)]
+    breakpoint_hit_bank: Option<u16>,
     #[serde(default)]
     breakpoint_skip_once: bool,
 }
@@ -315,6 +321,7 @@ impl WaveProc {
             sleep_for: 0,
             is_running: false,
             current_ins_addr: 0,
+            current_ins_bank: 0,
             bank1_select: 0,
             save_ri: VMRegister::default(),
             save_except: default_except_register(),
@@ -322,7 +329,9 @@ impl WaveProc {
             mod_selects: default_module_selects(),
             con_store: VMConsts::default(),
             breakpoints: Vec::new(),
+            bank_breakpoints: Vec::new(),
             breakpoint_hit: None,
+            breakpoint_hit_bank: None,
             breakpoint_skip_once: false,
         }
     }
@@ -340,16 +349,32 @@ impl WaveProc {
             return false;
         };
         self.breakpoints.remove(index);
-        if self.breakpoint_hit == Some(addr) {
+        if self.breakpoint_hit == Some(addr)
+            && !self.breakpoint_hit_bank.is_some_and(|bank| self.bank_breakpoints.contains(&(bank, addr))) {
             self.breakpoint_hit = None;
+            self.breakpoint_hit_bank = None;
             self.breakpoint_skip_once = false;
         }
         true
     }
     pub fn clear_breakpoints(&mut self) {
         self.breakpoints.clear();
+        self.bank_breakpoints.clear();
         self.breakpoint_hit = None;
+        self.breakpoint_hit_bank = None;
         self.breakpoint_skip_once = false;
+    }
+    pub fn set_bank_breakpoints(&mut self, breakpoints: Vec<(u16, u16)>) {
+        self.bank_breakpoints = breakpoints;
+        if let Some(addr) = self.breakpoint_hit {
+            if !self.breakpoints.contains(&addr)
+                && !self.breakpoint_hit_bank.is_some_and(|bank| self.bank_breakpoints.contains(&(bank, addr)))
+            {
+                self.breakpoint_hit = None;
+                self.breakpoint_hit_bank = None;
+                self.breakpoint_skip_once = false;
+            }
+        }
     }
     pub fn breakpoint_hit(&self) -> Option<u16> {
         self.breakpoint_hit
@@ -691,11 +716,18 @@ impl WaveProc {
         if self.breakpoint_skip_once {
             self.breakpoint_skip_once = false;
             self.breakpoint_hit = None;
-        } else if self.breakpoints.contains(&addr) {
+            self.breakpoint_hit_bank = None;
+        } else if self.breakpoints.contains(&addr)
+            || (addr >= MEM_PRIV_NVT_END && addr < MEM_PRIV_NV_END
+                && self.bank_breakpoints.contains(&(self.bank1_select, addr))) {
             self.breakpoint_hit = Some(addr);
+            self.breakpoint_hit_bank = if addr >= MEM_PRIV_NVT_END && addr < MEM_PRIV_NV_END {
+                Some(self.bank1_select)
+            } else { None };
             return Err(VMError::Breakpoint);
         } else {
             self.breakpoint_hit = None;
+            self.breakpoint_hit_bank = None;
         }
         let is_priv_exec = is_priv_mem(addr);
         let is_nta_exec = is_nta_mem(addr);
@@ -707,6 +739,7 @@ impl WaveProc {
         }
         let value = self.read_mem(ctx, addr);
         self.current_ins_addr = addr;
+        self.current_ins_bank = self.bank1_select;
         self.ins_ptr.inc_addr();
         let opc = Opcode::parse(value);
         #[cfg(test)]
@@ -1995,8 +2028,8 @@ impl VMAccessPriv for VMUser {
             let bank = proc.bank1_select as usize;
             if bank >= MEM_BLOCK_START && bank < MEM_BLOCK_END {
                 let bank_index = bank - MEM_BLOCK_START;
-                self.mem_blocks[bank_index]
-                    .mem[addr as usize - MEM_PRIV_NVT_END as usize]
+                self.mem_blocks.get(bank_index)
+                    .map_or(0, |block| block.mem[addr as usize - MEM_PRIV_NVT_END as usize])
             } else { 0 }
         } else { 0 }
     }
@@ -2014,6 +2047,9 @@ impl VMAccessPriv for VMUser {
             let bank = proc.bank1_select as usize;
             if bank >= MEM_BLOCK_START && bank < MEM_BLOCK_END {
                 let bank_index = bank - MEM_BLOCK_START;
+                if bank_index >= self.mem_blocks.len() {
+                    self.mem_blocks.resize_with(bank_index + 1, MemoryBlock::default);
+                }
                 self.mem_blocks[bank_index]
                     .mem[addr as usize - MEM_PRIV_NVT_END as usize]
                     = value;
@@ -2075,9 +2111,11 @@ impl SimulationVM {
     pub fn user_run(&mut self, user: u64) {
         let user = self.make_user(user);
         let user_addr: *mut VMUser = Box::as_mut(user);
-        user.proc.breakpoint_skip_once = user.proc.breakpoint_hit == Some(user.proc.ins_ptr.x);
+        user.proc.breakpoint_skip_once = user.proc.breakpoint_hit == Some(user.proc.ins_ptr.x)
+            && user.proc.breakpoint_hit_bank.map_or(true, |bank| bank == user.proc.bank1_select);
         if user.proc.breakpoint_skip_once {
             user.proc.breakpoint_hit = None;
+            user.proc.breakpoint_hit_bank = None;
         }
         user.proc.is_running = true;
         if !self.processes.contains(&user_addr) {
@@ -2096,14 +2134,17 @@ impl SimulationVM {
         let user = self.make_user(user);
         user.proc.ins_ptr.x = 0x40;
         user.proc.breakpoint_hit = None;
+        user.proc.breakpoint_hit_bank = None;
         user.proc.breakpoint_skip_once = false;
     }
     pub fn agent_run(&mut self, user: u64) {
         let user = self.make_user(user);
         let user_addr: *mut VMUser = Box::as_mut(user);
-        user.agent.breakpoint_skip_once = user.agent.breakpoint_hit == Some(user.agent.ins_ptr.x);
+        user.agent.breakpoint_skip_once = user.agent.breakpoint_hit == Some(user.agent.ins_ptr.x)
+            && user.agent.breakpoint_hit_bank.map_or(true, |bank| bank == user.agent.bank1_select);
         if user.agent.breakpoint_skip_once {
             user.agent.breakpoint_hit = None;
+            user.agent.breakpoint_hit_bank = None;
         }
         user.agent.is_running = true;
         if !self.processes.contains(&user_addr) {
@@ -2122,6 +2163,7 @@ impl SimulationVM {
         let user = self.make_user(user);
         user.agent.ins_ptr.x = 0x40;
         user.agent.breakpoint_hit = None;
+        user.agent.breakpoint_hit_bank = None;
         user.agent.breakpoint_skip_once = false;
     }
     pub fn user_new(&mut self, user: u64) -> &mut Box<VMUser> {
@@ -3664,13 +3706,16 @@ mod tests {
                 is_running: true,
                 bank1_select: 1,
                 current_ins_addr: 0,
+                current_ins_bank: 0,
                 save_except: VMRegister{x:343, y: 93, z: 1002, w: 32906},
                 save_ri: VMRegister{x: 1015, y: 235, z: 2338, w: 0xe3bc},
                 core_id: 1,
                 con_store: VMConsts::default(),
                 mod_selects: default_module_selects(),
                 breakpoints: vec![0x40, 0x50],
+                bank_breakpoints: Vec::new(),
                 breakpoint_hit: None,
+                breakpoint_hit_bank: None,
                 breakpoint_skip_once: false,
                 protect: VMProtections {
                     core_control: true,
@@ -3697,13 +3742,16 @@ mod tests {
                 is_running: true,
                 bank1_select: 1,
                 current_ins_addr: 0,
+                current_ins_bank: 0,
                 save_except: VMRegister{x:344, y: 94, z: 1003, w: 32907},
                 save_ri: VMRegister{x: 1016, y: 236, z: 2339, w: 0xe3bd},
                 core_id: 2,
                 con_store: VMConsts::default(),
                 mod_selects: default_module_selects(),
                 breakpoints: Vec::new(),
+                bank_breakpoints: Vec::new(),
                 breakpoint_hit: None,
+                breakpoint_hit_bank: None,
                 breakpoint_skip_once: false,
                 protect: VMProtections {
                     core_control: true,
