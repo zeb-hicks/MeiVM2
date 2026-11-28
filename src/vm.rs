@@ -34,6 +34,7 @@ pub const MEM_PRIV_RA_START: u16 = 0x400;
 pub const MEM_PRIV_RA_END: u16 = 0x800;
 pub const MEM_PRIV_V_START: u16 = 0x800;
 pub const MEM_PRIV_V_END: u16 = 0x1000;
+pub const MEM_PRIV_V_SIZE: usize = (MEM_PRIV_V_END - MEM_PRIV_V_START) as usize;
 pub const MEM_PRIV_AREA_END: u16 = 0x1000;
 pub const MEM_SHARED_START: u16 = 0x1000;
 pub const MEM_SHARED_SIZE: u16 = 0x2000;
@@ -205,6 +206,8 @@ pub struct WaveProc {
     pub ins_ptr: VMRegister,
     #[serde(deserialize_with = "deserialize_vmproc_mem", serialize_with = "serialize_vmproc_mem")]
     pub priv_mem: [u16; MEM_PRIV_NV_SIZE],
+    #[serde(skip, default = "default_volatile_mem")]
+    volatile_mem: Box<[u16; MEM_PRIV_V_SIZE]>,
     pub sleep_for: u32,
     lval: VMRegister,
     rval: VMRegister,
@@ -239,6 +242,10 @@ pub struct WaveProc {
     breakpoint_hit_bank: Option<u16>,
     #[serde(default)]
     breakpoint_skip_once: bool,
+}
+
+fn default_volatile_mem() -> Box<[u16; MEM_PRIV_V_SIZE]> {
+    Box::new([0; MEM_PRIV_V_SIZE])
 }
 
 fn serialize_vmproc_mem<S>(value: &[u16; MEM_PRIV_NV_SIZE], serializer: S) -> Result<S::Ok, S::Error> where S: Serializer {
@@ -318,6 +325,7 @@ impl WaveProc {
             reg: [VMRegister::default(); 7],
             ins_ptr: VMRegister{x:MEM_PRIV_NV_START, y:0, z:0, w:0}, // reg15.x is instruction pointer
             priv_mem: [0; MEM_PRIV_NV_SIZE],
+            volatile_mem: default_volatile_mem(),
             sleep_for: 0,
             is_running: false,
             current_ins_addr: 0,
@@ -482,7 +490,8 @@ impl WaveProc {
             MEM_PRIV_IO_START..MEM_PRIV_IO_END =>
                 read_io(self, ctx, addr - MEM_PRIV_IO_START),
             MEM_PRIV_RA_START..MEM_PRIV_RA_END => 0,
-            MEM_PRIV_V_START..MEM_PRIV_V_END => 0,
+            MEM_PRIV_V_START..MEM_PRIV_V_END =>
+                self.volatile_mem[(addr - MEM_PRIV_V_START) as usize],
             MEM_SHARED_START..MEM_SHARED_END =>
                 ctx.vm.memory[(addr as usize).wrapping_sub(MEM_SHARED_START_U)].0,
             _ => 0
@@ -516,6 +525,7 @@ impl WaveProc {
             MEM_PRIV_RA_START..MEM_PRIV_RA_END => {
             }
             MEM_PRIV_V_START..MEM_PRIV_V_END => {
+                self.volatile_mem[(addr - MEM_PRIV_V_START) as usize] = value;
             }
             MEM_SHARED_START..MEM_SHARED_END => {
                 ctx.vm.memory[(addr as usize).wrapping_sub(MEM_SHARED_START_U)].0 = value;
@@ -2075,6 +2085,8 @@ impl VMAccessPriv for VMUser {
                 self.mem_blocks.get(bank_index)
                     .map_or(0, |block| block.mem[addr as usize - MEM_PRIV_NVT_END as usize])
             } else { 0 }
+        } else if (MEM_PRIV_V_START..MEM_PRIV_V_END).contains(&addr) {
+            proc.volatile_mem[(addr - MEM_PRIV_V_START) as usize]
         } else { 0 }
     }
     fn write_priv(&mut self, core_id: u8, addr: u16, value: u16) {
@@ -2098,6 +2110,8 @@ impl VMAccessPriv for VMUser {
                     .mem[addr as usize - MEM_PRIV_NVT_END as usize]
                     = value;
             }
+        } else if (MEM_PRIV_V_START..MEM_PRIV_V_END).contains(&addr) {
+            proc.volatile_mem[(addr - MEM_PRIV_V_START) as usize] = value;
         }
     }
 }
@@ -2172,7 +2186,9 @@ impl SimulationVM {
     }
     pub fn user_reset(&mut self, user: u64) {
         let user = self.make_user(user);
-        *user.proc = WaveProc::new(0);
+        let mut proc = WaveProc::new(0);
+        std::mem::swap(&mut proc.volatile_mem, &mut user.proc.volatile_mem);
+        *user.proc = proc;
     }
     pub fn user_restart(&mut self, user: u64) {
         let user = self.make_user(user);
@@ -2201,7 +2217,9 @@ impl SimulationVM {
     }
     pub fn agent_reset(&mut self, user: u64) {
         let user = self.make_user(user);
-        *user.agent = WaveProc::new(1);
+        let mut agent = WaveProc::new(1);
+        std::mem::swap(&mut agent.volatile_mem, &mut user.agent.volatile_mem);
+        *user.agent = agent;
     }
     pub fn agent_restart(&mut self, user: u64) {
         let user = self.make_user(user);
@@ -3015,6 +3033,98 @@ mod tests {
         }
         vm
     }
+
+    #[test]
+    fn volatile_memory_core_load_store_and_fetch() {
+        let mut vm = SimulationVM::new();
+        let user = vm.user_new(0);
+        for core in 0..=1 {
+            for (offset, value) in [0x0107, 0x8106, 0x0000].into_iter().enumerate() {
+                user.write_priv(core, 0x900 + offset as u16, value);
+            }
+            let proc = if core == 0 { &mut user.proc } else { &mut user.agent };
+            proc.cval[0] = VMRegister { x: 0x1234 + core as u16, y: 0x2345, z: 0x3456, w: 0x4567 };
+            proc.cval[1].x = MEM_PRIV_V_END - 1;
+            proc.ins_ptr.x = 0x900;
+        }
+        vm.user_run(0);
+        vm.agent_run(0);
+        vm.tick(40);
+
+        let user = vm.find_user(0).unwrap();
+        for core in 0..=1 {
+            let proc = if core == 0 { &user.proc } else { &user.agent };
+            assert!(!proc.is_running);
+            assert_eq!(proc.reg[0], proc.cval[0]);
+            assert_eq!(user.read_priv(core, MEM_PRIV_V_END - 1), 0x1234 + core as u16);
+            assert_eq!(user.read_priv(core, MEM_PRIV_V_START), 0x2345);
+            assert_eq!(user.read_priv(core, MEM_PRIV_V_START + 1), 0x3456);
+            assert_eq!(user.read_priv(core, MEM_PRIV_V_START + 2), 0x4567);
+        }
+        assert_eq!(vm.read_shared(MEM_SHARED_START), 0);
+    }
+
+    #[test]
+    fn volatile_memory_fetch_wraps_at_end() {
+        let mut vm = SimulationVM::new();
+        let user = vm.user_new(0);
+        user.write_priv(0, MEM_PRIV_V_END - 1, 0x00cc);
+        user.write_priv(0, MEM_PRIV_V_START, 0x0000);
+        user.proc.ins_ptr.x = MEM_PRIV_V_END - 1;
+        user.proc.set_breakpoint(MEM_PRIV_V_START);
+        vm.user_run(0);
+        vm.tick(2);
+        let proc = &vm.find_user(0).unwrap().proc;
+        assert_eq!(proc.current_ins_addr, MEM_PRIV_V_END - 1);
+        assert_eq!(proc.ins_ptr.x, MEM_PRIV_V_START);
+        assert_eq!(proc.breakpoint_hit(), Some(MEM_PRIV_V_START));
+    }
+
+    #[test]
+    fn volatile_memory_host_isolation_and_reset() {
+        let mut vm = SimulationVM::new();
+        let user = vm.user_new(0);
+        assert_eq!(user.read_priv(0, MEM_PRIV_V_START), 0);
+        assert_eq!(user.read_priv(1, MEM_PRIV_V_END - 1), 0);
+        user.write_priv(0, MEM_PRIV_V_START, 0x1111);
+        user.write_priv(1, MEM_PRIV_V_START, 0x2222);
+        user.write_priv(0, MEM_PRIV_V_END - 1, 0x3333);
+        user.write_priv(2, MEM_PRIV_V_START, 0xffff);
+        user.write_priv(0, MEM_PRIV_V_START - 1, 0xffff);
+        user.write_priv(0, MEM_PRIV_V_END, 0xffff);
+        assert_eq!(user.read_priv(2, MEM_PRIV_V_START), 0);
+        assert_eq!(user.read_priv(0, MEM_PRIV_V_START - 1), 0);
+        assert_eq!(user.read_priv(0, MEM_PRIV_V_END), 0);
+        assert_eq!(vm.user_new(1).read_priv(0, MEM_PRIV_V_START), 0);
+        vm.user_reset(0);
+        vm.agent_reset(0);
+        let user = vm.find_user(0).unwrap();
+        assert_eq!(user.read_priv(0, MEM_PRIV_V_START), 0x1111);
+        assert_eq!(user.read_priv(1, MEM_PRIV_V_START), 0x2222);
+        assert_eq!(user.read_priv(0, MEM_PRIV_V_END - 1), 0x3333);
+    }
+
+    #[test]
+    fn volatile_memory_is_not_persisted() {
+        let mut vm = SimulationVM::new();
+        let user = vm.user_new(0);
+        user.write_priv(0, MEM_PRIV_NV_START, 0x4321);
+        let before = write_persist(&vm).unwrap();
+        let user = vm.find_user_mut(0).unwrap();
+        user.write_priv(0, MEM_PRIV_V_START, 0x1234);
+        user.write_priv(1, MEM_PRIV_V_END - 1, 0x5678);
+        let after = write_persist(&vm).unwrap();
+        assert_eq!(before, after);
+
+        for bytes in [&before, &after] {
+            let restored: SimulationVM = read_persist(bytes).unwrap();
+            let user = restored.find_user(0).unwrap();
+            assert_eq!(user.read_priv(0, MEM_PRIV_NV_START), 0x4321);
+            assert_eq!(user.read_priv(0, MEM_PRIV_V_START), 0);
+            assert_eq!(user.read_priv(1, MEM_PRIV_V_END - 1), 0);
+        }
+    }
+
     #[test]
     fn breakpoints_stop_before_instruction_and_resume_once() {
         let mut vm = vm_setup(&[], &[0x00cc, 0x00cc, 0x0000]);
@@ -3769,6 +3879,7 @@ mod tests {
                 sleep_for: 22,
                 defer: Some(DeferredOp::DelayLoad(0x32, RegIndex::R4)),
                 priv_mem: [0; MEM_PRIV_NV_SIZE],
+                volatile_mem: default_volatile_mem(),
                 is_running: true,
                 bank1_select: 1,
                 current_ins_addr: 0,
@@ -3805,6 +3916,7 @@ mod tests {
                 sleep_for: 22,
                 defer: Some(DeferredOp::DelayLoad(0x32, RegIndex::R4)),
                 priv_mem: [0; MEM_PRIV_NV_SIZE],
+                volatile_mem: default_volatile_mem(),
                 is_running: true,
                 bank1_select: 1,
                 current_ins_addr: 0,
