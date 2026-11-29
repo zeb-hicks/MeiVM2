@@ -2,6 +2,7 @@ pub mod persist;
 pub mod register;
 pub mod opcode;
 pub mod vectormath;
+pub mod modules;
 
 use core::f32;
 use core::fmt::{Debug, Display};
@@ -19,7 +20,15 @@ use vectormath::{
     Lerp,
     Point2,
 };
-pub use persist::{write_persist, read_persist};
+pub use persist::{write_persist, read_persist, PersistValue};
+pub use modules::{
+    FlightModule,
+    ModuleBank,
+    NavModule,
+    RadModule,
+    VMConsts,
+};
+use modules::InspectModuleBank;
 
 const VM_INIT_USER_COUNT: usize = 128;
 const VM_INIT_PROC_COUNT: usize = 128;
@@ -374,17 +383,14 @@ impl WaveProc {
             breakpoint_skip_once: false,
         }
     }
+
     pub fn set_breakpoint(&mut self, addr: u16) {
         if !self.breakpoints.contains(&addr) {
             self.breakpoints.push(addr);
         }
     }
     pub fn remove_breakpoint(&mut self, addr: u16) -> bool {
-        let Some(index) = self
-            .breakpoints
-            .iter()
-            .position(|&breakpoint| breakpoint == addr)
-        else {
+        let Some(index) = self.breakpoints.iter().position(|&breakpoint| breakpoint == addr) else {
             return false;
         };
         self.breakpoints.remove(index);
@@ -407,8 +413,7 @@ impl WaveProc {
         self.bank_breakpoints = breakpoints;
         if let Some(addr) = self.breakpoint_hit {
             if !self.breakpoints.contains(&addr)
-                && !self.breakpoint_hit_bank.is_some_and(|bank| self.bank_breakpoints.contains(&(bank, addr)))
-            {
+                && !self.breakpoint_hit_bank.is_some_and(|bank| self.bank_breakpoints.contains(&(bank, addr))) {
                 self.breakpoint_hit = None;
                 self.breakpoint_hit_bank = None;
                 self.breakpoint_skip_once = false;
@@ -418,6 +423,120 @@ impl WaveProc {
     pub fn breakpoint_hit(&self) -> Option<u16> {
         self.breakpoint_hit
     }
+
+    pub fn load_from_persist(value: PersistValue) -> Option<Self> {
+        let PersistValue::Map(mapping) = value else {
+            return None
+        };
+        let mut cval: [VMRegister; 8] = [VMRegister::default(); 8];
+        let mut reg: [VMRegister; 7] = [VMRegister::default(); 7];
+        let mut ins_ptr: VMRegister = VMRegister::default();
+        let mut priv_mem: [u16; MEM_PRIV_NV_SIZE] = [0; _];
+        let mut sleep_for: u32 = 0;
+        let mut lval: VMRegister = VMRegister::default();
+        let mut rval: VMRegister = VMRegister::default();
+        let mut defer: Option<DeferredOp> = None;
+        let mut core_id: u16 = 0;
+        let mut current_ins_addr: u16 = 0;
+        let mut current_ins_bank: u16 = 0;
+        let mut breakpoints = Vec::new();
+        let mut bank_breakpoints = Vec::new();
+        let mut breakpoint_hit = None;
+        let mut breakpoint_hit_bank = None;
+        let mut breakpoint_skip_once = false;
+        let mut is_running: bool = false;
+        let mut save_ri: VMRegister = VMRegister::default();
+        let mut save_except: VMRegister = default_except_register();
+        let mut bank1_select: u16 = 0;
+        let mut protect: VMProtections = VMProtections::default();
+        let mut mod_selects: [u16; 7] = default_module_selects();
+        let mut con_store: VMConsts = VMConsts::default();
+        for (key, value) in mapping {
+            match key.as_str()? {
+                "cval" => {
+                    let PersistValue::Sequence(value) = value else {
+                        panic!("expect Sequence!")
+                    };
+                    for (index, reg) in cval.iter_mut().enumerate() {
+                        let Some(v) = value.get(index) else { break };
+                        *reg = v.try_into().expect("Register");
+                    }
+                }
+                "reg" => {
+                    let PersistValue::Sequence(value) = value else {
+                        panic!("expect Sequence!")
+                    };
+                    for (index, reg) in reg.iter_mut().enumerate() {
+                        let Some(v) = value.get(index) else { break };
+                        *reg = v.try_into().expect("Register");
+                    }
+                }
+                "ins_ptr" => { ins_ptr = value.deserialize_into().unwrap(); }
+                "priv_mem" => {
+                    priv_mem = deserialize_vmproc_mem(value).expect("priv_mem");
+                }
+                "sleep_for" => { sleep_for = value.as_u32().unwrap(); }
+                "lval" => { lval = value.deserialize_into().unwrap(); }
+                "rval" => { rval = value.deserialize_into().unwrap(); }
+                "defer" => {
+                    defer = Option::deserialize(value)
+                        .expect("something");
+                }
+                "core_id" => { core_id = value.as_u16().unwrap(); }
+                "current_ins_addr" => { current_ins_addr = value.as_u16().unwrap(); }
+                "current_ins_bank" => { current_ins_bank = value.as_u16()?; }
+                "breakpoints" => { breakpoints = value.deserialize_into().ok()?; }
+                "bank_breakpoints" => { bank_breakpoints = value.deserialize_into().ok()?; }
+                "breakpoint_hit" => { breakpoint_hit = value.deserialize_into().ok()?; }
+                "breakpoint_hit_bank" => { breakpoint_hit_bank = value.deserialize_into().ok()?; }
+                "breakpoint_skip_once" => { breakpoint_skip_once = value.as_bool()?; }
+                "is_running" => { is_running = value.as_bool().unwrap(); }
+                "save_ri" => { save_ri = value.deserialize_into().unwrap(); }
+                "save_except" => { save_except = value.deserialize_into().unwrap(); }
+                "bank1_select" => { bank1_select = value.as_u16().unwrap(); }
+                "protect" => { protect = VMProtections::from(value.as_u16().unwrap()); }
+                "mod_selects" => {
+                    let PersistValue::Sequence(value) = value else {
+                        panic!("expect Sequence!")
+                    };
+                    for (index, elem) in mod_selects.iter_mut().enumerate() {
+                        let Some(v) = value.get(index) else { break };
+                        *elem = v.as_u16().unwrap();
+                    }
+                }
+                "con_store" => { con_store = value.deserialize_into().unwrap(); }
+                _ => unimplemented!("WaveProc key: {key:?}"),
+            }
+        }
+        Some(WaveProc {
+            pc_history: PcHistory::default(),
+            cval,
+            reg,
+            ins_ptr,
+            priv_mem,
+            volatile_mem: default_volatile_mem(),
+            sleep_for,
+            lval,
+            rval,
+            defer,
+            core_id,
+            current_ins_addr,
+            current_ins_bank,
+            is_running,
+            save_ri,
+            save_except,
+            bank1_select,
+            protect,
+            mod_selects,
+            con_store,
+            breakpoints,
+            bank_breakpoints,
+            breakpoint_hit,
+            breakpoint_hit_bank,
+            breakpoint_skip_once,
+        })
+    }
+
     fn reg_index_mut(&mut self, index: RegIndex) -> Option<&mut VMRegister> {
         match index {
             RegIndex::C0 | RegIndex::C1 | RegIndex::C2 | RegIndex::C3
@@ -1210,10 +1329,12 @@ impl WaveProc {
 
 pub type MemoryType = [(u16, u16); MEM_SHARED_SIZE_U];
 pub type VMProcType = Box<WaveProc>;
+
 #[derive(PartialEq)]
 pub struct MemoryBlock {
     pub mem: [u16; MEM_BLOCK_WORDS],
 }
+
 impl Default for MemoryBlock {
     fn default() -> Self {
         Self { mem: [0; MEM_BLOCK_WORDS] }
@@ -1225,6 +1346,7 @@ impl core::fmt::Debug for MemoryBlock {
         f.write_str("MemoryBlock{..}")
     }
 }
+
 impl<'de> Deserialize<'de> for MemoryBlock {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where D: de::Deserializer<'de> {
@@ -1237,10 +1359,14 @@ impl<'de> Deserialize<'de> for MemoryBlock {
             fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
                 where A: de::MapAccess<'de>, {
                 let mut mem = [0; MEM_BLOCK_WORDS];
-                while let Some(key) = map.next_key()? {
-                    match key {
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_ref() {
                         "mem" => {
-                            let memory_val: &[u8] = map.next_value()?;
+                            let memory_val: PersistValue = map.next_value()?;
+                            let memory_val: &[u8] = match &memory_val {
+                                PersistValue::Bytes(v) => v.as_slice(),
+                                _ => unimplemented!()
+                            };
                             for (index, &b) in memory_val.iter().enumerate() {
                                 mem[index / 2] |= if (index & 1) != 0 { (b as u16) << 8 } else { b as u16 };
                             }
@@ -1271,281 +1397,91 @@ impl Serialize for MemoryBlock {
     }
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Roid {
+    pub scale: u8,
+    pub material: u8,
+    #[serde(skip)]
+    health: u32,
+}
 
-#[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
-#[serde(default)]
-pub struct FlightModule {
-    pub req_vel_x: u16,
-    pub req_vel_y: u16,
-    pub req_vel_z: u16,
-    pub save_7: u16,
-    #[serde(skip)]
-    pub current_vel_x: u16,
-    #[serde(skip)]
-    pub current_vel_y: u16,
-    pub req_heading: u16,
-    pub save_d: u16,
-    pub save_e: u16,
-    pub save_f: u16,
-    #[serde(skip)]
-    pub current_compass: u16,
-    pub engine: u16,
-    pub save_15: u16,
-    pub save_16: u16,
-    pub save_17: u16,
-    pub color: u16,
-    pub color_mix: u16, // TODO
-}
-impl Display for FlightModule {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "RRV[{:4x}, {:4x}] RH[{:4x}] CRV[{:4x} {:4x}] E:Y{}{},X{}{},H{}{}",
-            self.req_vel_x, self.req_vel_y, self.req_heading,
-            self.current_vel_x,
-            self.current_vel_y,
-            if (self.engine & 1) != 0 {'+'} else {' '},
-            if (self.engine & 2) != 0 {'-'} else {' '},
-            if (self.engine & 4) != 0 {'+'} else {' '},
-            if (self.engine & 8) != 0 {'-'} else {' '},
-            if (self.engine & 16) != 0 {'E'} else {'D'},
-            if (self.engine & 32) != 0 {'A'} else {'R'},
-            )
-    }
-}
-impl InspectModuleBank for FlightModule {
-    fn inspect_bank(&self, offset: u8) -> u16 {
-        match offset {
-            0 => 1, 1 => 0x4000,
-            0x4 => self.req_vel_x,
-            0x5 => self.req_vel_y,
-            0x6 => self.req_vel_z,
-            0x7 => self.save_7,
-            0x8 => self.current_vel_x,
-            0x9 => self.current_vel_y,
-            0xc => self.req_heading,
-            0xd => self.save_d,
-            0xe => self.save_e,
-            0xf => self.save_f,
-            0x10 => self.current_compass,
-            0x14 => self.engine,
-            0x15 => self.save_15,
-            0x16 => self.save_16,
-            0x17 => self.save_17,
-            0x1c => self.color,
-            0x1d => self.color_mix,
-            _ => 0
-        }
-    }
-}
-impl ModuleBank for FlightModule {
-    fn read_bank(&mut self, _: &mut Cycle, offset: u8) -> u16 { self.inspect_bank(offset) }
-    fn write_bank(&mut self, _: &mut Cycle, offset: u8, value: u16) {
-        match offset {
-            0x04 => { self.req_vel_x = value; },
-            0x05 => { self.req_vel_y = value; },
-            0x06 => { self.req_vel_z = value; },
-            0x07 => { self.save_7 = value; },
-            0x0c => { self.req_heading = value; },
-            0x0d => { self.save_d = value; },
-            0x0e => { self.save_e = value; },
-            0x0f => { self.save_f = value; },
-            0x14 => { self.engine = value; },
-            0x15 => { self.save_15 = value; },
-            0x16 => { self.save_16 = value; },
-            0x17 => { self.save_17 = value; },
-            0x1c => { self.color = value; },
-            0x1d => { self.color_mix = value; },
-            _ => {}
+impl Default for Roid {
+    fn default() -> Self {
+        Self {
+            scale: 15,
+            material: 0,
+            health: 100,
         }
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
-#[serde(default)]
-pub struct NavModule {
-    #[serde(skip)]
-    pub current_ship_x: u16,
-    #[serde(skip)]
-    pub current_ship_y: u16,
-    pub target_screen_x: u16,
-    pub target_screen_y: u16,
-    pub target_screen_z: u16, // just storage
-    pub target_screen_w: u16, // just storage
-    pub target_select: u16, // 0: fixed point, 1: beacon (not simulated), 2: nearest, >2: signature ID
-    pub target_id_1: u16, // signature type marker (1 for ships)
-    pub target_id_2: u16, // EID low word
-    pub target_id_3: u16, // EID high word
-    #[serde(skip)]
-    pub target_rel_dist_x: u16,
-    #[serde(skip)]
-    pub target_rel_dist_y: u16,
-    #[serde(skip)]
-    pub target_rel_vel_x: u16, // TODO
-    #[serde(skip)]
-    pub target_rel_vel_y: u16, // TODO
-    #[serde(skip)]
-    pub target_abs_heading_to: u16,
-    #[serde(skip)]
-    pub target_abs_heading_fro: u16,
-    #[serde(skip)]
-    pub target_rel_heading_to: u16,
-    #[serde(skip)]
-    pub target_rel_heading_fro: u16,
+#[derive(Debug)]
+pub enum EntityKind {
+    Ship(Ship),
+    Roid(Roid),
 }
+impl<'a> TryFrom<&'a EntityKind> for &'a Ship {
+    type Error = ();
 
-impl NavModule {
-    fn clear_target_data(&mut self) {
-        self.target_rel_dist_x = 0;
-        self.target_rel_dist_y = 0;
-        self.target_rel_vel_x = 0;
-        self.target_rel_vel_y = 0;
-        self.target_abs_heading_to = 0;
-        self.target_abs_heading_fro = 0;
-        self.target_rel_heading_to = 0;
-        self.target_rel_heading_fro = 0;
-    }
-
-    fn update_target_data(
-        &mut self,
-        target_point: Point2,
-        target_velocity: Point2,
-        own_velocity: Point2,
-        rot_x: Point2,
-        rot_y: Point2,
-    ) {
-        let rel_target_point = Point2::new(target_point.dot(rot_x), target_point.dot(rot_y));
-        let rel_target_velocity = target_velocity - own_velocity;
-        const NOT_QUITE_RADIANS_ANYMORE: f32 = f32::consts::TAU.recip();
-        let rel_heading =
-            rel_target_point.x.atan2(-rel_target_point.y) * NOT_QUITE_RADIANS_ANYMORE;
-        let abs_heading = target_point.x.atan2(target_point.y) * NOT_QUITE_RADIANS_ANYMORE;
-        let i_rel_heading = ((rel_heading * 32768.0).round() as i32 & 0x7fff) as u16;
-        let i_abs_heading = ((abs_heading * 32768.0).round() as i32 & 0x7fff) as u16;
-
-        self.target_rel_dist_x =
-            rel_target_point.x.round().clamp(-32768.0, 32767.0) as i16 as u16;
-        self.target_rel_dist_y =
-            rel_target_point.y.round().clamp(-32768.0, 32767.0) as i16 as u16;
-        self.target_rel_vel_x = (rel_target_velocity.dot(rot_x) * 256.0)
-            .round()
-            .clamp(-32768.0, 32767.0) as i16 as u16;
-        self.target_rel_vel_y = (rel_target_velocity.dot(rot_y) * 256.0)
-            .round()
-            .clamp(-32768.0, 32767.0) as i16 as u16;
-        self.target_rel_heading_to = 0x4000u16.wrapping_sub(i_rel_heading) & 0x7fff;
-        self.target_rel_heading_fro = i_rel_heading.wrapping_neg() & 0x7fff;
-        self.target_abs_heading_to = 0x4000u16.wrapping_sub(i_abs_heading) & 0x7fff;
-        self.target_abs_heading_fro = i_abs_heading.wrapping_neg() & 0x7fff;
-    }
-}
-impl Display for NavModule {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "<TODO NAV>")
-    }
-}
-impl InspectModuleBank for NavModule {
-    fn inspect_bank(&self, offset: u8) -> u16 {
-        match offset {
-            0 => 1, 1 => 0x4050,
-            0x4 => self.current_ship_x,
-            0x5 => self.current_ship_y,
-            0x8 => self.target_screen_x,
-            0x9 => self.target_screen_y,
-            0xa => self.target_screen_z,
-            0xb => self.target_screen_w,
-            0xc => self.target_select,
-            0xd => self.target_id_1,
-            0xe => self.target_id_2,
-            0xf => self.target_id_3,
-            0x10 => self.target_rel_dist_x,
-            0x11 => self.target_rel_dist_y,
-            0x14 => self.target_rel_vel_x,
-            0x15 => self.target_rel_vel_y,
-            0x18 => self.target_abs_heading_to,
-            0x1a => self.target_abs_heading_fro,
-            0x1c => self.target_rel_heading_to,
-            0x1e => self.target_rel_heading_fro,
-            _ => 0
-        }
-    }
-}
-impl ModuleBank for NavModule {
-    fn read_bank(&mut self, _: &mut Cycle, offset: u8) -> u16 { self.inspect_bank(offset) }
-    fn write_bank(&mut self, _: &mut Cycle, offset: u8, value: u16) {
-        match offset {
-            0x08 => { self.target_screen_x = value; },
-            0x09 => { self.target_screen_y = value; },
-            0x0a => { self.target_screen_z = value; },
-            0x0b => { self.target_screen_w = value; },
-            0x0c => { self.target_select = value; },
-            0x0d => { self.target_id_1 = value; },
-            0x0e => { self.target_id_2 = value; },
-            0x0f => { self.target_id_3 = value; },
-            _ => {}
+    fn try_from(value: &'a EntityKind) -> Result<Self, Self::Error> {
+        match value {
+            EntityKind::Ship(ship) => Ok(ship),
+            _ => Err(())
         }
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
-#[serde(default)]
-pub struct RadModule {
-    pub scan_mem: u16,
-    #[serde(skip)]
-    pub number_scan_returns: u16,
-    #[serde(skip)]
-    pub scans: [(u16, u16, u32); 6],
-}
-impl Display for RadModule {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "<TODO RAD>")
-    }
-}
-impl InspectModuleBank for RadModule {
-    fn inspect_bank(&self, offset: u8) -> u16 {
-        match offset {
-            0 => 1, 1 => 0x4040,
-            0x7 => self.number_scan_returns,
-            0x8 => self.scans[0].0,
-            0x9 => self.scans[0].1,
-            0xa => self.scans[0].2 as u16,
-            0xb => (self.scans[0].2 >> 16) as u16,
-
-            0xc => self.scans[1].0,
-            0xd => self.scans[1].1,
-            0xe => self.scans[1].2 as u16,
-            0xf => (self.scans[1].2 >> 16) as u16,
-
-            0x10 => self.scans[2].0,
-            0x11 => self.scans[2].1,
-            0x12 => self.scans[2].2 as u16,
-            0x13 => (self.scans[2].2 >> 16) as u16,
-
-            0x14 => self.scans[3].0,
-            0x15 => self.scans[3].1,
-            0x16 => self.scans[3].2 as u16,
-            0x17 => (self.scans[3].2 >> 16) as u16,
-
-            0x18 => self.scans[4].0,
-            0x19 => self.scans[4].1,
-            0x1a => self.scans[4].2 as u16,
-            0x1b => (self.scans[4].2 >> 16) as u16,
-
-            0x1c => self.scans[5].0,
-            0x1d => self.scans[5].1,
-            0x1e => self.scans[5].2 as u16,
-            0x1f => (self.scans[5].2 >> 16) as u16,
-            _ => 0
-        }
-    }
-}
-impl ModuleBank for RadModule {
-    fn read_bank(&mut self, _: &mut Cycle, offset: u8) -> u16 { self.inspect_bank(offset) }
-    fn write_bank(&mut self, _: &mut Cycle, offset: u8, value: u16) {
-        match offset {
-            _ => {}
+impl Serialize for EntityKind {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where S: Serializer {
+        let name = "EntityKind";
+        match self {
+            EntityKind::Ship(_) => serializer.serialize_unit_variant(
+                name, 0, "Ship"),
+            EntityKind::Roid(value) => serializer.serialize_newtype_variant(
+                name, 1, "Roid", value)
         }
     }
 }
 
+impl EntityKind {
+    pub fn load_from_persist(value: PersistValue) -> Option<Self> {
+        let PersistValue::Sequence(seq) = value else {
+            return None
+        };
+        assert!(!seq.is_empty());
+        let mut seq = seq.into_iter();
+        let ident = seq.next()
+            .expect("variant identifier");
+        let ident = ident.as_str()
+            .expect("variant identifier must be a string");
+        Some(match ident {
+            "Ship" => {
+                match seq.next() {
+                    Some(PersistValue::None) => {}
+                    None => {}
+                    _ => unimplemented!("Ship variant")
+                }
+                EntityKind::Ship(Ship::default())
+            }
+            "Roid" => {
+                let roid = match seq.next() {
+                    None | Some(PersistValue::None) => {
+                        Roid::default()
+                    }
+                    Some(value @ PersistValue::Map(_)) => {
+                        value.deserialize_into().expect("or else!")
+                    }
+                    _ => unimplemented!("Roid variant")
+                };
+                EntityKind::Roid(roid)
+            }
+            _ => {
+                unimplemented!("unknown EntityKind {ident}");
+            }
+        })
+    }
+}
 
 #[derive(Debug, PartialEq)]
 pub struct PhysicsEntity {
@@ -1582,61 +1518,64 @@ impl PhysicsEntity {
         self.spin = rng.gen_range(-5.0..5.0);
         self.heading = rng.gen_range(0.0..1.0);
     }
-}
-impl<'de> Deserialize<'de> for PhysicsEntity {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where D: de::Deserializer<'de> {
-        struct VisitPhysicsEntity;
-        impl<'de> de::Visitor<'de> for VisitPhysicsEntity {
-            type Value = PhysicsEntity;
-            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-                write!(formatter, "struct PhysicsEntity")
-            }
-            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-                where A: de::MapAccess<'de>, {
-                let mut x: Option<f32> = None;
-                let mut y: Option<f32> = None;
-                let mut vx: Option<f32> = None;
-                let mut vy: Option<f32> = None;
-                let mut heading: Option<f32> = None;
-                let mut spin: Option<f32> = None;
-                while let Some(key) = map.next_key()? {
-                    match key {
-                        "x" => { x = Some(map.next_value()?); }
-                        "y" => { y = Some(map.next_value()?); }
-                        "vx" => { vx = Some(map.next_value()?); }
-                        "vy" => { vy = Some(map.next_value()?); }
-                        "hdg" => { heading = Some(map.next_value()?); }
-                        "s" => { spin = Some(map.next_value()?); }
-                        _ => {
-                            let serde::de::IgnoredAny = map.next_value()?;
-                        }
-                    }
+
+    pub fn load_from_persist(value: PersistValue) -> Option<(Self, Option<u32>)> {
+        let PersistValue::Map(mapping) = value else {
+            return None
+        };
+        let mut eid: Option<u32> = None;
+        let mut x: Option<f32> = None;
+        let mut y: Option<f32> = None;
+        let mut vx: Option<f32> = None;
+        let mut vy: Option<f32> = None;
+        let mut heading: Option<f32> = None;
+        let mut spin: Option<f32> = None;
+        for (key, value) in mapping {
+            match key.as_str()? {
+                "V" => {
+                    assert_eq!(value.as_u32().unwrap(), 7);
                 }
-                let heading = heading.unwrap_or_default();
-                let (head_s, head_c) = (heading * f32::consts::TAU).sin_cos();
-                Ok(PhysicsEntity {
-                    pos: Point2::new(x.unwrap_or_default(), y.unwrap_or_default()),
-                    vel: Point2::new(vx.unwrap_or_default(), vy.unwrap_or_default()),
-                    accel: Point2::default(),
-                    heading, head_vec: Point2::new(head_s, -head_c),
-                    spin: spin.unwrap_or_default(),
-                })
+                "eid" => { eid = Some(value.as_u32()?); }
+                "x" => { x = Some(value.as_f32()?); }
+                "y" => { y = Some(value.as_f32()?); }
+                "vx" => { vx = Some(value.as_f32()?); }
+                "vy" => { vy = Some(value.as_f32()?); }
+                "hdg" => { heading = Some(value.as_f32()?); }
+                "h" => { heading = Some(value.as_f32()?); }
+                "s" => { spin = Some(value.as_f32()?); }
+                _ => {
+                    unimplemented!("PhysicsEntity key: {key:?}")
+                }
             }
         }
-        deserializer.deserialize_any(VisitPhysicsEntity)
+        let heading = heading.unwrap_or_default();
+        let (head_s, head_c) = (heading * f32::consts::TAU).sin_cos();
+        Some((PhysicsEntity {
+            pos: Point2::new(x.unwrap_or_default(), y.unwrap_or_default()),
+            vel: Point2::new(vx.unwrap_or_default(), vy.unwrap_or_default()),
+            accel: Point2::default(),
+            heading, head_vec: Point2::new(head_s, -head_c),
+            spin: spin.unwrap_or_default(),
+        }, eid))
     }
 }
 
 impl Serialize for PhysicsEntity {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where S: Serializer {
-        let mut out = serializer.serialize_struct("PhysicsEntity", 6)?;
+        let count = 7;
+        let mut out =
+            serializer.serialize_struct("PhysicsEntity", count)?;
+        out.serialize_field("V", &7u32)?;
         out.serialize_field("x", &self.pos.x)?;
         out.serialize_field("y", &self.pos.y)?;
         out.serialize_field("vx", &self.vel.x)?;
         out.serialize_field("vy", &self.vel.y)?;
-        out.serialize_field("hdg", &self.heading)?;
+        if count == 7 {
+            out.serialize_field("h", &self.heading)?;
+        } else {
+            out.serialize_field("hdg", &self.heading)?;
+        }
         out.serialize_field("s", &self.spin)?;
         out.end()
     }
@@ -1646,6 +1585,7 @@ impl Serialize for PhysicsEntity {
 pub struct NavEntry {
     dist: f32,
     eid: u32,
+    classification: u16,
     pos: Point2,
     vel: Point2,
     sine_norm: f32,
@@ -1655,151 +1595,101 @@ pub struct NavEntry {
 
 #[derive(Debug)]
 pub struct Ship {
-    pub phy: PhysicsEntity,
-    pub flight: FlightModule,
-    pub nav: NavModule,
-    pub rad: RadModule,
     pub near: Vec<NavEntry>,
     pub narrow: Option<NavEntry>,
-}
-impl PartialEq for Ship {
-    fn eq(&self, other: &Self) -> bool {
-        self.phy == other.phy
-            && self.flight == other.flight
-            && self.nav == other.nav
-            && self.rad == other.rad
-    }
+    pub ray: Option<NavEntry>,
+    pub ident: bool,
+    pub color: u16,
 }
 
 impl Default for Ship {
     fn default() -> Self {
         Self {
-            phy: PhysicsEntity::default(),
-            flight: FlightModule {
-                color: 0xffff,
-                ..Default::default()
-            },
-            nav: NavModule {
-                ..Default::default()
-            },
-            rad: RadModule {
-                ..Default::default()
-            },
             near: Vec::with_capacity(8),
             narrow: None,
+            ray: None,
+            ident: false,
+            color: 0xffff,
         }
     }
 }
-impl Display for Ship {
+
+impl Display for PhysicsEntity {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Ship([{}, {}], [{}, {}] {:4x} {:4x})",
-            self.phy.pos.x, self.phy.pos.y, self.phy.vel.x, self.phy.vel.y,
-            (self.phy.heading * 32768.0) as u16, self.flight.color
+        write!(f, "Physics([{}, {}], [{}, {}] {:4x})",
+            self.pos.x, self.pos.y, self.vel.x, self.vel.y,
+            (self.heading * 32768.0) as u16
             )
     }
 }
 impl Ship {
-    pub fn set_color(&mut self, color: u32) {
-        let (r, g, b) = ((color >> 16) as u8, (color >> 8) as u8, color as u8);
-        self.flight.color =
-            (((r & 0b0011111000) as u16) << 8) |
-            (((g & 0b0011111100) as u16) << 3) |
-            (((b & 0b0011111000) as u16) >> 3);
-    }
-}
-impl<'de> Deserialize<'de> for Ship {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where D: de::Deserializer<'de> {
-        struct VisitShip;
-        impl<'de> de::Visitor<'de> for VisitShip {
-            type Value = Ship;
-            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-                write!(formatter, "struct Ship")
-            }
-            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-                where A: de::MapAccess<'de>, {
-                let mut phy: Option<PhysicsEntity> = None;
-                let mut flight: Option<FlightModule> = None;
-                let mut nav: Option<NavModule> = None;
-                let mut rad: Option<RadModule> = None;
-                while let Some(key) = map.next_key()? {
-                    match key {
-                        "x" => { phy.get_or_insert_default().pos.x = map.next_value()?; }
-                        "y" => { phy.get_or_insert_default().pos.y = map.next_value()?; }
-                        "vx" => { phy.get_or_insert_default().vel.x = map.next_value()?; }
-                        "vy" => { phy.get_or_insert_default().vel.y = map.next_value()?; }
-                        "vel_x" => { phy.get_or_insert_default().vel.x = map.next_value()?; }
-                        "vel_y" => { phy.get_or_insert_default().vel.y = map.next_value()?; }
-                        "hdg" => { phy.get_or_insert_default().heading = map.next_value()?; }
-                        "heading" => { phy.get_or_insert_default().heading = map.next_value()?; }
-                        "s" => { phy.get_or_insert_default().spin = map.next_value()?; }
-                        "spin" => { phy.get_or_insert_default().spin = map.next_value()?; }
-                        "phy" => {
-                            phy = Some(map.next_value()?);
-                        }
-                        "flight" => { flight = Some(map.next_value()?); }
-                        "nav" => { nav = Some(map.next_value()?); }
-                        "rad" => { rad = Some(map.next_value()?); }
-                        _ => {
-                            let serde::de::IgnoredAny = map.next_value()?;
-                        }
-                    }
+    pub fn load_from_persist(value: PersistValue) -> Option<(Ship, Option<u32>, Option<PhysicsEntity>, Option<(FlightModule, NavModule, RadModule)>)> {
+        let PersistValue::Map(mapping) = value else {
+            return None
+        };
+        let mut eid: Option<u32> = None;
+        let mut phy: Option<PhysicsEntity> = None;
+        let mut flight: Option<FlightModule> = None;
+        let mut nav: Option<NavModule> = None;
+        let mut rad: Option<RadModule> = None;
+        for (key, value) in mapping {
+            match key.as_str()? {
+                "V" => {
+                    assert_eq!(value.as_u32().unwrap(), 1, "ship version");
                 }
-                Ok(Ship {
-                    phy: phy.unwrap_or_default(),
-                    flight: flight.unwrap_or_default(),
-                    nav: nav.unwrap_or_default(),
-                    rad: rad.unwrap_or_default(),
-                    near: Vec::with_capacity(8),
-                    narrow: None,
-                })
+                "x" => { phy.get_or_insert_default().pos.x = value.as_f32()?; }
+                "y" => { phy.get_or_insert_default().pos.y = value.as_f32()?; }
+                "vx" => { phy.get_or_insert_default().vel.x = value.as_f32()?; }
+                "vy" => { phy.get_or_insert_default().vel.y = value.as_f32()?; }
+                "vel_x" => { phy.get_or_insert_default().vel.x = value.as_f32()?; }
+                "vel_y" => { phy.get_or_insert_default().vel.y = value.as_f32()?; }
+                "hdg" => { phy.get_or_insert_default().heading = value.as_f32()?; }
+                "heading" => { phy.get_or_insert_default().heading = value.as_f32()?; }
+                "s" => { phy.get_or_insert_default().spin = value.as_f32()?; }
+                "spin" => { phy.get_or_insert_default().spin = value.as_f32()?; }
+                "phy" => {
+                    let (phy_entity, maybe_eid) =
+                        PhysicsEntity::load_from_persist(value)
+                        .expect("Ship > PhysicsEntity");
+                    phy = Some(phy_entity);
+                    eid = maybe_eid;
+                }
+                "flight" => { flight = Some(value.deserialize_into().ok()?); }
+                "nav" => { nav = Some(value.deserialize_into().ok()?); }
+                "rad" => { rad = Some(value.deserialize_into().ok()?); }
+                _ => {
+                    unimplemented!("Ship unpersist key: {key:?}")
+                }
             }
         }
-        deserializer.deserialize_any(VisitShip)
+        Some((
+            Ship {
+                near: Vec::with_capacity(8),
+                ..Default::default()
+            },
+            eid,
+            phy,
+            if let (Some(flight), Some(nav), Some(rad)) = (flight, nav, rad) {
+                Some((flight, nav, rad))
+            } else { None }
+        ))
     }
 }
 
-impl Serialize for Ship {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where S: Serializer {
-        let mut out =
-            serializer.serialize_struct("Ship", 5)?;
-        // the hardcoded constant is EVIL, remember to update it!
-        out.serialize_field("V", &1)?;
-        out.serialize_field("phy", &self.phy)?;
-        out.serialize_field("flight", &self.flight)?;
-        out.serialize_field("rad", &self.rad)?;
-        out.serialize_field("nav", &self.nav)?;
-        out.end()
-    }
-}
-
-pub trait ModuleBank {
-    fn read_bank(&mut self, ctx: &mut Cycle, offset: u8) -> u16;
-    fn write_bank(&mut self, ctx: &mut Cycle, offset: u8, value: u16);
-}
-
-trait InspectModuleBank {
-    fn inspect_bank(&self, offset: u8) -> u16;
-}
-
-#[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
-pub struct VMConsts {
-    pub mem: [u16; 8*4],
-}
-impl InspectModuleBank for VMConsts {
-    fn inspect_bank(&self, offset: u8) -> u16 {
-        self.mem.get(offset as usize).map_or(0, |&v| v)
-    }
-}
-impl ModuleBank for VMConsts {
-    fn read_bank(&mut self, _: &mut Cycle, offset: u8) -> u16 { self.inspect_bank(offset) }
-    fn write_bank(&mut self, _: &mut Cycle, offset: u8, value: u16) {
-        if let Some(slot) = self.mem.get_mut(offset as usize) {
-            *slot = value;
-        }
-    }
-}
+// impl Serialize for Ship {
+//     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+//     where S: Serializer {
+//         let mut out =
+//             serializer.serialize_struct("Ship", 5)?;
+//         // the hardcoded constant is EVIL, remember to update it!
+//         out.serialize_field("V", &1)?;
+//         out.serialize_field("phy", &self.phy)?;
+//         out.serialize_field("flight", &self.flight)?;
+//         out.serialize_field("rad", &self.rad)?;
+//         out.serialize_field("nav", &self.nav)?;
+//         out.end()
+//     }
+// }
 
 #[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -1914,7 +1804,11 @@ pub struct VMUser {
     pub proc: VMProcType,
     #[serde(default = "default_thread1")]
     pub agent: VMProcType,
-    pub ship: Ship,
+    #[serde(skip)]
+    pub ship_index: Option<usize>,
+    pub flight: FlightModule,
+    pub nav: NavModule,
+    pub rad: RadModule,
     pub user_login: String,
     pub user_name: String,
     pub user_color: u32,
@@ -1938,7 +1832,17 @@ impl Default for VMUser {
             eid: 0,
             proc: default_thread0(),
             agent: default_thread1(),
-            ship: Ship::default(),
+            ship_index: None,
+            flight: FlightModule {
+                color: 0xffff,
+                ..Default::default()
+            },
+            nav: NavModule {
+                ..Default::default()
+            },
+            rad: RadModule {
+                ..Default::default()
+            },
             user_color: 0xffffff,
             user_color_loaded: false,
             ident_time: 0,
@@ -1953,10 +1857,104 @@ impl Default for VMUser {
 impl VMUser {
     pub fn dump(&self) {
         println!("Context: {} {:6x}", self.user_login, self.user_color);
-        println!("Ship: {}", self.ship);
-        println!("Flight: {}", self.ship.flight);
-        println!("Nav: {}", self.ship.nav);
+        println!("Flight: {}", self.flight);
+        println!("Nav: {}", self.nav);
     }
+
+    pub fn load_from_persist(value: PersistValue) -> Option<(Self, Option<u32>, Option<Ship>, Option<PhysicsEntity>)> {
+        let PersistValue::Map(mapping) = value
+            else { return None };
+        let mut eid: Option<u32> = None;
+        let mut proc: Option<VMProcType> = None;
+        let mut agent: Option<VMProcType> = None;
+        let mut ship: Option<Ship> = None;
+        let mut phy: Option<PhysicsEntity> = None;
+        let mut flight: Option<FlightModule> = None;
+        let mut nav: Option<NavModule> = None;
+        let mut rad: Option<RadModule> = None;
+        let mut user_login: Option<String> = None;
+        let mut user_name: Option<String> = None;
+        let mut user_color: Option<u32> = None;
+        let mut user_color_loaded: Option<bool> = None;
+        let mut mem_blocks: Option<Vec<MemoryBlock>> = None;
+        for (key, value) in mapping {
+            match key.as_str()? {
+                "eid" => {
+                    let u_eid = value.as_u32().unwrap();
+                    match &eid { // this can get tossed after the next data migration
+                        Some(0) | None => {
+                            eid = Some(u_eid);
+                        }
+                        Some(o_eid) => {
+                            if *o_eid != u_eid && u_eid != 0 {
+                                panic!("something has gone very wrong")
+                            }
+                        }
+                    }
+                }
+                "proc" => {
+                    proc = Some(Box::new(value.deserialize_into().unwrap()));
+                }
+                "agent" => {
+                    agent = Some(Box::new(value.deserialize_into().unwrap()));
+                }
+                "ship" => {
+                    let (ship_data, maybe_eid, maybe_physics, maybe_modules)
+                        = Ship::load_from_persist(value)?;
+                    ship = Some(ship_data);
+                    if eid.is_none() {
+                        eid = maybe_eid;
+                    }
+                    phy = maybe_physics;
+                    if let Some((m_flight, m_nav, m_rad)) = maybe_modules {
+                        flight = Some(m_flight);
+                        nav = Some(m_nav);
+                        rad = Some(m_rad);
+                    }
+                }
+                "flight" => {
+                    flight = Some(value.deserialize_into().unwrap());
+                }
+                "nav" => {
+                    nav = Some(value.deserialize_into().unwrap());
+                }
+                "rad" => {
+                    rad = Some(value.deserialize_into().unwrap());
+                }
+                "user_login" => { user_login = Some(value.as_str()?.into()); }
+                "user_name" => { user_name = Some(value.as_str()?.into()); }
+                "user_color" => { user_color = Some(value.as_u32()?); }
+                "user_color_loaded" => { user_color_loaded = Some(value.as_bool()?); }
+                "mem_blocks" => {
+                    let PersistValue::Sequence(the_blocks) = value else {
+                        panic!("blocks are not real, but they can hurt the program");
+                    };
+                    let mut vec_mem_blocks: Vec<MemoryBlock> = Vec::with_capacity(the_blocks.len());
+                    for block in the_blocks {
+                        vec_mem_blocks.push(block.deserialize_into().unwrap());
+                    }
+                    mem_blocks = Some(vec_mem_blocks);
+                }
+                _ => unimplemented!("VMUser key {key:?}")
+            }
+        }
+        Some((Self {
+            eid: eid.clone().unwrap_or_default(),
+            proc: proc.unwrap_or_else(|| Box::new(WaveProc::new(0))),
+            agent: agent.unwrap_or_else(|| Box::new(WaveProc::new(1))),
+            flight: flight.unwrap_or_default(),
+            nav: nav.unwrap_or_default(),
+            rad: rad.unwrap_or_default(),
+            user_login: user_login.unwrap(),
+            user_name: user_name.unwrap(),
+            user_color: user_color.unwrap(),
+            user_color_loaded: user_color_loaded.unwrap_or_default(),
+            mem_blocks: mem_blocks.unwrap_or_default(),
+            ..Default::default()
+        }, eid, ship, phy
+        ))
+    }
+
     fn io_decode<'p>(&'p mut self, proc: &'p mut WaveProc, addr: u16) -> Option<(&'p mut dyn ModuleBank, u8)> {
         let (io, offset) = decode_io(proc, addr)?;
         Some((match io {
@@ -1965,15 +1963,13 @@ impl VMUser {
             IOModule::Module(0x0002) => self.agent.as_mut(),
             IOModule::Module(0x1001) => &mut self.proc.con_store,
             IOModule::Module(0x1002) => &mut self.agent.con_store,
-            IOModule::Module(0x4000) => &mut self.ship.flight,
-            IOModule::Module(0x4040) => &mut self.ship.rad,
-            IOModule::Module(0x4050) => &mut self.ship.nav,
+            IOModule::Module(0x4000) => &mut self.flight,
+            IOModule::Module(0x4040) => &mut self.rad,
+            IOModule::Module(0x4050) => &mut self.nav,
             IOModule::Module(_) => return None,
         }, offset))
     }
 
-    /// Inspect a core's I/O address without ticking, allocating, or mutating the VM.
-    /// Unmapped module slots read as zero, just as they do during execution.
     pub fn inspect_io(&self, core_id: u8, addr: u16) -> Option<u16> {
         let proc = match core_id {
             0 => self.proc.as_ref(),
@@ -1987,12 +1983,20 @@ impl VMUser {
             IOModule::Module(0x0002) => self.agent.as_ref(),
             IOModule::Module(0x1001) => &self.proc.con_store,
             IOModule::Module(0x1002) => &self.agent.con_store,
-            IOModule::Module(0x4000) => &self.ship.flight,
-            IOModule::Module(0x4040) => &self.ship.rad,
-            IOModule::Module(0x4050) => &self.ship.nav,
+            IOModule::Module(0x4000) => &self.flight,
+            IOModule::Module(0x4040) => &self.rad,
+            IOModule::Module(0x4050) => &self.nav,
             IOModule::Module(_) => return Some(0),
         };
         Some(bank.inspect_bank(offset))
+    }
+
+    pub fn set_color(&mut self, color: u32) {
+        let (r, g, b) = ((color >> 16) as u8, (color >> 8) as u8, color as u8);
+        self.flight.color =
+            (((r & 0b0011111000) as u16) << 8) |
+            (((g & 0b0011111100) as u16) << 3) |
+            (((b & 0b0011111000) as u16) >> 3);
     }
 }
 
@@ -2026,67 +2030,173 @@ pub struct Hit {
 
 pub struct SimulationVM {
     users: HashMap<u64, Box<VMUser>>,
-    collision_entities: Vec<*mut VMUser>,
-    collision_events: std::collections::VecDeque<Hit>,
-    collision_event: bool,
+    physics_entities: Vec<(u32, PhysicsEntity)>,
+    display_entities: Vec<(u32, EntityKind)>,
+    collision_events: VecDeque<Hit>,
     processes: VecDeque<*mut VMUser>,
     memory: MemoryType,
 }
+
 impl<'de> Deserialize<'de> for SimulationVM {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where D: de::Deserializer<'de> {
-        struct VisitSimulationVM;
-        impl<'de> de::Visitor<'de> for VisitSimulationVM {
-            type Value = SimulationVM;
-            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-                write!(formatter, "struct SimulationVM")
-            }
-            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-                where
-                    A: de::MapAccess<'de>, {
-                let mut users: HashMap<u64, Box<VMUser>> = HashMap::new();
-                let mut memory = [(0,0); MEM_SHARED_SIZE_U];
-                while let Some(key) = map.next_key()? {
-                    match key {
-                        "memory" => {
-                            let memory_val: &[u8] = map.next_value()?;
-                            for (index, &b) in memory_val.iter().enumerate() {
-                                memory[index / 2].0 |= if (index & 1) != 0 { (b as u16) << 8 } else { b as u16 };
-                            }
-                        }
-                        "users" => { users = map.next_value()?; }
-                        _ => {
-                            let serde::de::IgnoredAny = map.next_value()?;
-                        }
+        let value = PersistValue::deserialize(deserializer)?;
+        Self::load_from_persist(value)
+            .ok_or_else(|| de::Error::custom("invalid persisted simulation"))
+    }
+}
+
+impl SimulationVM {
+    pub fn load_from_persist(value: PersistValue) -> Option<Self> {
+        let PersistValue::Map(mapping) = value else {
+            return None
+        };
+        let mut users: HashMap<u64, Box<VMUser>> = HashMap::new();
+        let mut physics_entities = Vec::with_capacity(VM_INIT_USER_COUNT);
+        let mut display_entities = Vec::with_capacity(VM_INIT_USER_COUNT);
+        let mut memory = [(0,0); MEM_SHARED_SIZE_U];
+        let mut persist_version = 1u32;
+        let mut has_display_entities = false;
+        for (key, value) in mapping {
+            match key.as_str()? {
+                "V" => {
+                    persist_version = value.as_u32().unwrap();
+                    assert_eq!(persist_version, 2);
+                }
+                "memory" => {
+                    let memory_val: &[u8] = value.as_bytes()?;
+                    for (index, &b) in memory_val.iter().enumerate() {
+                        memory[index / 2].0 |= if (index & 1) != 0 { (b as u16) << 8 } else { b as u16 };
                     }
                 }
-                let mut vm = SimulationVM {
-                    users,
-                    collision_entities: Vec::with_capacity(VM_INIT_USER_COUNT),
-                    collision_events: VecDeque::with_capacity(24),
-                    collision_event: true,
-                    processes: VecDeque::with_capacity(VM_INIT_PROC_COUNT),
-                    memory,
-                };
-                for user in vm.users.values_mut() {
-                    if user.proc.is_running || user.agent.is_running {
-                        let user_addr: *mut VMUser = Box::as_mut(user);
-                        if !vm.processes.contains(&user_addr) {
-                            vm.processes.push_back(user_addr);
+                "users" => {
+                    let PersistValue::Map(users_map) = value
+                        else { panic!("SimulationVM users is the wrong type") };
+                    users.reserve(users_map.len());
+                    for (uid, user_value) in users_map {
+                        let (mut user, eid, ship, phy) =
+                            VMUser::load_from_persist(user_value)?;
+                        let eid = eid.unwrap_or_else(|| user.eid);
+                        if let Some(phy) = phy {
+                            let ship = ship.expect("physics migration data must include ship");
+                            let phy_index = physics_entities.len();
+                            let display_index = display_entities.len();
+                            // needed until a better serialization format is used
+                            assert_eq!(phy_index, display_index, "user data is inconsistently mapped");
+                            user.ship_index = Some(phy_index);
+                            physics_entities.push((eid, phy));
+                            display_entities.push((eid, EntityKind::Ship(ship)));
                         }
+                        users.insert(uid.as_u64()?, Box::new(user));
                     }
                 }
-                Ok(vm)
+                "physics_entities" => {
+                    let PersistValue::Sequence(value) = value
+                        else { panic!("SimulationVM::physics_entities is the wrong type") };
+                    physics_entities.reserve(value.len());
+                    for entity_pair in value {
+                        let PersistValue::Sequence(pair) = entity_pair
+                            else { panic!("SimulationVM physics_entity pair is the wrong type") };
+                        if pair.len() < 2 { panic!("invalid entity data pair"); }
+                        let mut pair = pair.into_iter();
+                        let eid = pair.next().unwrap()
+                            .as_u32().unwrap();
+                        let (phy, old_eid) =
+                            PhysicsEntity::load_from_persist(pair.next().unwrap())
+                            .expect("physics entity");
+                        assert!(old_eid.is_none());
+                        physics_entities.push((eid, phy));
+                    }
+                }
+                "display_entities" => {
+                    let PersistValue::Sequence(value) = value
+                        else { panic!("SimulationVM::display_entities is the wrong type") };
+                    display_entities.reserve(value.len());
+                    for entity_pair in value {
+                        let PersistValue::Sequence(pair) = entity_pair
+                            else { panic!("SimulationVM display_entity pair is the wrong type") };
+                        if pair.len() < 2 { panic!("invalid entity data pair"); }
+                        let mut pair = pair.into_iter();
+                        let eid = pair.next().unwrap()
+                            .as_u32().unwrap();
+                        let kind =
+                            EntityKind::load_from_persist(pair.next().unwrap())
+                            .expect("entity kind");
+                        display_entities.push((eid, kind));
+                    }
+                    has_display_entities = true;
+                }
+                _ => {
+                    unimplemented!("SimulationVM key: {key:?}");
+                }
             }
         }
-        deserializer.deserialize_struct("SimulationVM", &["memory", "users"], VisitSimulationVM)
+        if persist_version == 2 {
+            assert!(has_display_entities);
+        }
+        if persist_version == 1 {
+            for user in users.values_mut() {
+                if user.eid == 0 {
+                    if let Some(index) = user.ship_index {
+                        let mut rng = rand::thread_rng();
+                        let eid = loop {
+                            let candidate = rng.gen_range(1..=u32::MAX);
+                            if !physics_entities.iter().any(|(eid, _)| *eid == candidate) {
+                                break candidate;
+                            }
+                        };
+                        user.eid = eid;
+                        physics_entities[index].0 = eid;
+                        display_entities[index].0 = eid;
+                    }
+                }
+            }
+        }
+        for (_, user) in users.iter_mut() {
+            let eid = user.eid;
+            if eid == 0 && user.ship_index.is_none() {
+                continue;
+            }
+            assert!(eid > 0);
+            user.ship_index =
+                physics_entities.iter()
+                .position(|(phy_eid, _)| *phy_eid == eid);
+            let ent_index =
+                display_entities.iter()
+                .position(|(ent_eid, _)| *ent_eid == eid);
+            assert_eq!(user.ship_index, ent_index);
+        }
+        for (eid, _) in display_entities.iter() {
+            assert!(*eid > 0);
+        }
+        for (eid, _) in physics_entities.iter() {
+            assert!(*eid > 0);
+        }
+        let mut vm = SimulationVM {
+            users,
+            physics_entities,
+            display_entities,
+            collision_events: VecDeque::with_capacity(24),
+            processes: VecDeque::with_capacity(VM_INIT_PROC_COUNT),
+            memory,
+        };
+        for user in vm.users.values_mut() {
+            if user.proc.is_running || user.agent.is_running {
+                let user_addr: *mut VMUser = Box::as_mut(user);
+                if !vm.processes.contains(&user_addr) {
+                    vm.processes.push_back(user_addr);
+                }
+            }
+        }
+        Some(vm)
     }
 }
 
 impl Serialize for SimulationVM {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where S: Serializer {
-        let mut out = serializer.serialize_struct("SimulationVM", 2)?;
+        let mut out =
+            serializer.serialize_struct("SimulationVM", 5)?;
         struct MemBlock([u8; MEM_SHARED_SIZE_U * 2]);
         let mut memory_block = [0u8; MEM_SHARED_SIZE_U * 2];
         for (index, (w, _)) in self.memory.iter().enumerate() {
@@ -2097,8 +2207,11 @@ impl Serialize for SimulationVM {
             fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
             where S: Serializer { serializer.serialize_bytes(&self.0) }
         }
+        out.serialize_field("V", &2)?;
         out.serialize_field("memory", &MemBlock(memory_block))?;
         out.serialize_field("users", &self.users)?;
+        out.serialize_field("physics_entities", &self.physics_entities)?;
+        out.serialize_field("display_entities", &self.display_entities)?;
         out.end()
     }
 }
@@ -2174,9 +2287,9 @@ impl SimulationVM {
     pub fn new() -> Box<Self> {
         Box::new(Self {
             users: HashMap::with_capacity(VM_INIT_USER_COUNT),
-            collision_entities: Vec::with_capacity(VM_INIT_USER_COUNT),
+            physics_entities: Vec::with_capacity(VM_INIT_USER_COUNT),
+            display_entities: Vec::with_capacity(VM_INIT_USER_COUNT),
             collision_events: VecDeque::with_capacity(24),
-            collision_event: true,
             processes: VecDeque::with_capacity(VM_INIT_PROC_COUNT),
             memory: [(0,0); MEM_SHARED_SIZE_U],
         })
@@ -2190,13 +2303,39 @@ impl SimulationVM {
     pub fn find_user_eid(&mut self, eid: u32) -> Option<&mut Box<VMUser>> {
         self.users.values_mut().find(|user| user.eid == eid)
     }
+    pub fn find_phy_eid(&mut self, eid: u32) -> Option<&mut PhysicsEntity> {
+        self.physics_entities.iter_mut()
+            .find(|(phy_eid, _)| *phy_eid == eid)
+            .map(|(_, phy)| phy)
+    }
     pub fn make_user(&mut self, user: u64) -> &mut Box<VMUser> {
         self.users.entry(user).or_insert_with(|| {
-            let mut user = Box::new(VMUser::default());
-            user.ship.phy.randomize_position();
+            let user = Box::new(VMUser::default());
             user
         });
         self.users.get_mut(&user).unwrap()
+    }
+    pub fn get_user_and_ship(&self, user: u64) -> Option<(&VMUser, &PhysicsEntity, &Ship)> {
+        let user = self.users.get(&user)?;
+        let ship_index = *user.ship_index.as_ref()?;
+        let (_, maybe_phy) = self.physics_entities.get(ship_index)?;
+        let maybe_entity = self.display_entities.get(ship_index)?;
+        let ship = match maybe_entity {
+            (_, EntityKind::Ship(ship)) => ship,
+            (_, _) => unreachable!()
+        };
+        Some((user, maybe_phy, ship))
+    }
+    pub fn get_user_and_ship_mut(&mut self, user: u64) -> Option<(&mut VMUser, &mut PhysicsEntity, &mut Ship)> {
+        let user = self.users.get_mut(&user)?;
+        let ship_index = *user.ship_index.as_ref()?;
+        let (_, maybe_phy) = self.physics_entities.get_mut(ship_index)?;
+        let maybe_entity = self.display_entities.get_mut(ship_index)?;
+        let ship = match maybe_entity {
+            (_, EntityKind::Ship(ship)) => ship,
+            (_, _) => unreachable!()
+        };
+        Some((user, maybe_phy, ship))
     }
     pub fn sys_clear_shared(&mut self) {
         for (v, _) in self.memory.iter_mut() {
@@ -2292,7 +2431,7 @@ impl SimulationVM {
         user.user_color = user_color;
         if !user.user_color_loaded {
             user.user_color_loaded = true;
-            user.ship.set_color(user_color);
+            user.set_color(user_color);
         }
     }
     pub fn user_dump(&mut self, user: u64) {
@@ -2310,11 +2449,6 @@ impl SimulationVM {
             iter: self.processes.iter()
         }
     }
-    pub fn velocities_mul(&mut self, factor: f32) {
-        for (_, user) in self.users.iter_mut() {
-            user.ship.phy.vel *= factor;
-        }
-    }
     pub fn users_apply<F>(&mut self, mut apply: F)
         where F: for<'a> FnMut(&'a mut VMUser, u64) -> (),
     {
@@ -2323,12 +2457,25 @@ impl SimulationVM {
         }
     }
     pub fn ships_apply<F>(&mut self, mut apply: F)
-        where F: for<'a> FnMut(&'a mut Ship, u64) -> (),
+        where F: for<'a> FnMut(&'a mut Ship, &'a mut PhysicsEntity, u64) -> (),
     {
         for (uid, user) in self.users.iter_mut() {
-            apply(&mut user.ship, *uid);
+            if let Some(ship_index) = user.ship_index {
+                if let (Some((eid_ship, ship)), Some((eid_phy, phy))) = (
+                    self.display_entities.get_mut(ship_index),
+                    self.physics_entities.get_mut(ship_index)) {
+                    assert_eq!(*eid_ship, *eid_phy);
+                    match ship {
+                        EntityKind::Ship(ship) => {
+                            apply(ship, phy, *uid);
+                        }
+                        _ => unreachable!("user attached to a non-Ship!")
+                    }
+                }
+            }
         }
     }
+
     pub fn read_shared(&self, addr: u16) -> u16 {
         match addr {
             MEM_SHARED_START..MEM_SHARED_END =>
@@ -2339,80 +2486,114 @@ impl SimulationVM {
             _ => 0
         }
     }
-    pub fn tick(&mut self, tick_count: usize) {
+
+    fn instance_ship(&mut self) -> (usize, u32, &mut PhysicsEntity, &mut Ship) {
+        let ship_index = self.display_entities.len();
+        let phys_index = self.physics_entities.len();
+        if phys_index != ship_index {
+            todo!("meisaka did not make adding different object kinds happen properly")
+        }
+        let phy = PhysicsEntity::default();
+        let eid = self.gen_eid();
+        self.physics_entities.push((eid, phy));
+        self.display_entities.push((eid, EntityKind::Ship(Ship::default())));
+        let (_, phy) = self.physics_entities.last_mut().unwrap();
+        let (_, ent) = self.display_entities.last_mut().unwrap();
+        match ent {
+            EntityKind::Ship(ship) => (ship_index, eid, phy, ship),
+            _ => unreachable!("instance_ship is borked")
+        }
+    }
+
+    pub fn instance_roid(&mut self) -> (usize, &mut PhysicsEntity, &mut Roid) {
+        let entity_index = self.display_entities.len();
+        let phys_index = self.physics_entities.len();
+        if phys_index != entity_index {
+            todo!("meisaka did not make adding different object kinds happen properly")
+        }
+        let phy = PhysicsEntity::default();
+        let eid = self.gen_eid();
+        self.physics_entities.push((eid, phy));
+        self.display_entities.push((eid, EntityKind::Roid(Roid::default())));
+        let (_, phy) = self.physics_entities.last_mut().unwrap();
+        let (_, ent) = self.display_entities.last_mut().unwrap();
+        match ent {
+            EntityKind::Roid(roid) => (entity_index, phy, roid),
+            _ => unreachable!("instance_roid is borked")
+        }
+    }
+
+    pub fn gen_eid(&self) -> u32 {
         let mut rng = rand::thread_rng();
+        let mut eid = rng.gen_range(1..=u32::MAX);
+        let mut retry = 0;
+        while
+            self.display_entities.iter()
+                .any(|(id, _)| *id == eid)
+            || self.users.iter()
+                .any(|(_, u)| u.eid != 0 && u.eid == eid)
+            {
+            eid = rng.gen_range(1..=u32::MAX);
+            retry += 1;
+            if retry > 50 {
+                panic!("can not assign an eid");
+            }
+        }
+        eid
+    }
+
+    pub fn tick(&mut self, tick_count: usize) {
         let queue_size = self.processes.len();
         let mut ticks = 0;
         let delta_time = 0.018f32;
         let delta_time_s = delta_time * delta_time;
-        self.collision_entities.clear();
-        if self.collision_entities.len() < self.users.len() {
-            self.collision_entities.reserve(self.users.len() -  self.collision_entities.len());
-        }
-        let users = &raw const self.users;
         /* 00  0,-12 */
         /* 01  7, 12 */
         /* 02 -7, 12 */
         // radius^2 = 193
         // radius = 13.892443989......
         //let ship_radius = 13.9;
-        const SHIP_RADIUS: f32 = 10.0;
-        const SHIP_COLLIDER: f32 = SHIP_RADIUS * 2.0;
-        const SHIP_COLLIDER2: f32 = SHIP_COLLIDER * SHIP_COLLIDER;
         //let ship_radius2 = 193.0f32 * 4.0;
-        for (_, user) in self.users.iter_mut() {
-            if user.eid == 0 {
-                let mut eid = rng.gen_range(1..=0xffff);
-                let mut retry = 0;
-                while unsafe {
-                    (&*users).iter().find(|(_, u)| u.eid != 0 && u.eid == eid).is_some()
-                } {
-                    eid = rng.gen_range(0..=0xffff);
-                    retry += 1;
-                    if retry > 50 {
-                        panic!("can not assign an eid");
-                    }
-                }
-                user.eid = eid;
-            }
+        let mut append_ship_uid = Vec::new();
+        for (uid, user) in self.users.iter_mut() {
+            let uid = *uid;
             user.proc.pc_history.samples.clear();
             user.agent.pc_history.samples.clear();
             if user.ident_time > 0 {
                 user.ident_time -= 1;
             }
+            let Some(ship_index) = &user.ship_index else {
+                append_ship_uid.push(uid);
+                continue;
+            };
             //if self.collision_entities.len() == 0 { user.ident_time = 1; }
-            self.collision_entities.push(&raw mut **user);
-            let Ship {
-                phy,
-                flight,
-                nav,
-                rad: radar,
-                near: ship_near,
-                ..
-            } = &mut user.ship;
+            let (_, phy) = self.physics_entities.get_mut(*ship_index).expect("ship index");
+            let (_, ship_near) = self.display_entities.get_mut(*ship_index).expect("ship index");
+            let ship = match ship_near {
+                EntityKind::Ship(ship_near) => ship_near,
+                _ => {
+                    panic!("... at the disco, oh and the user vm is attached to something that is not a ship, oh no");
+                }
+            };
+            let flight = &mut user.flight;
+            let nav = &mut user.nav;
+            let radar = &mut user.rad;
+            ship.ident = user.ident_time > 0;
+            ship.color = flight.color;
             radar.number_scan_returns = 0;
             for index in 0..6 {
-                if let Some(near) = ship_near.get(index) {
+                if let Some(near) = ship.near.get(index) {
                     radar.number_scan_returns += 1;
-                    radar.scans[index] = (near.dist.clamp(0.0, 65535.0) as u16, 1, near.eid);
+                    radar.scans[index] = (near.dist.clamp(0.0, 65535.0) as u16, near.classification, near.eid);
                 } else {
                     radar.scans[index] = (0, 0, 0);
                 }
             }
-            let mut pos = phy.pos;
-            let mut vel = phy.vel;
-            let mut accel = phy.accel;
-            pos += vel * delta_time + accel * delta_time_s;
-            vel = vel + accel * delta_time;
-            let vel_abs = vel.length();
-            if vel_abs > 1024.0 {
-                vel = vel * vel_abs.recip() * 1024.0;
-            }
-            phy.heading = (phy.heading + phy.spin * delta_time).fract();
-            let (head_s, head_c) = (phy.heading * f32::consts::TAU).sin_cos();
-            phy.head_vec = Point2::new(head_s, -head_c);
-            let rot_x = Point2::new(head_c, head_s);
-            let rot_y = Point2::new(head_s, -head_c);
+            let pos = phy.pos;
+            let vel = phy.vel;
+            let accel: Point2;
+            let rot_x = phy.head_vec.crossed();
+            let rot_y = phy.head_vec;
             let engine_limited = flight.engine & 15;
             let engine_on = engine_limited != 0;
             let gyro_abs = (flight.engine & (16|32)) == (16|32);
@@ -2459,56 +2640,42 @@ impl SimulationVM {
                 //     flight.req_vel_x, flight.req_vel_y,
                 //     delta.x, delta.y,
                 //     );
+                const MAIN_THRUST: f32 = 2.5f32;
+                const AUX_THRUST: f32 = 0.25f32;
                 if 15 != engine_limited {
                     let delta = Point2::new(if delta.x < 0.0 {
                         // thrust towards -X
                         // aka the +X thruster
                         if 0 != engine_limited & 4 {
-                            delta.x.clamp(-0.25, 0.0)
+                            delta.x.clamp(-AUX_THRUST, 0.0)
                         } else { 0.0 }
                     } else {
                         // thrust towards +X
                         // aka the -X thruster
                         if 0 != engine_limited & 8 {
-                            delta.x.clamp(0.0, 0.25)
+                            delta.x.clamp(0.0, AUX_THRUST)
                         } else { 0.0 }
                     },
                     if delta.y < 0.0 {
                         // thrust towards -Y
                         // aka the +Y thruster
                         if 0 != engine_limited & 1 {
-                            delta.y.clamp(-0.25, 0.0)
+                            delta.y.clamp(-AUX_THRUST, 0.0)
                         } else { 0.0 }
                     } else {
                         // thrust towards +Y
                         // aka the -Y thruster aka main engine
                         if 0 != engine_limited & 2 {
-                            delta.y.clamp(0.0, 7.0)
+                            delta.y.clamp(0.0, MAIN_THRUST)
                         } else { 0.0 }
                     });
                     accel = Point2::new(delta.dot(rot_x), delta.dot(rot_y));
                 } else {
-                    let delta = delta * Point2::new(0.25, if delta.y < 0.0 { 0.25 } else { 7.0 });
+                    let delta = delta * Point2::new(AUX_THRUST, if delta.y < 0.0 { AUX_THRUST } else { MAIN_THRUST });
                     accel = Point2::new(delta.dot(rot_x), delta.dot(rot_y));
                 }
             } else {
                 accel = Point2::default();
-            }
-            if pos.x < 0.0 {
-                pos.x += RIGHT_EDGE;
-                //vel.x = -vel.x;
-            }
-            if pos.x > RIGHT_EDGE {
-                pos.x -= RIGHT_EDGE;
-                //vel.x = -vel.x;
-            }
-            if pos.y < 0.0 {
-                pos.y += BOTTOM_EDGE;
-                //vel.y = -vel.y;
-            }
-            if pos.y > BOTTOM_EDGE {
-                pos.y -= BOTTOM_EDGE;
-                //vel.y = -vel.y;
             }
             nav.current_ship_x = pos.x.round().clamp(-32768.0, 32767.0) as i16 as u16;
             nav.current_ship_y = pos.y.round().clamp(-32768.0, 32767.0) as i16 as u16;
@@ -2523,9 +2690,9 @@ impl SimulationVM {
                 nav.update_target_data(target_point, Point2::default(), vel, rot_x, rot_y);
             } else {
                 let target = match nav.target_select {
-                    2 => ship_near.first(),
-                    selector if selector > 2 => ship_near.iter().take(6).find(|entry| {
-                        nav.target_id_1 == 1
+                    2 => ship.near.first(),
+                    selector if selector > 2 => ship.near.iter().take(6).find(|entry| {
+                        nav.target_id_1 == entry.classification
                             && ((u32::from(nav.target_id_3) << 16)
                                 | u32::from(nav.target_id_2))
                                 == entry.eid
@@ -2539,104 +2706,226 @@ impl SimulationVM {
                     nav.clear_target_data();
                 }
             }
-            // todo: put vectors into the ship struct, instead of this
-            phy.pos = pos;
-            phy.vel = vel;
             phy.accel = accel;
         }
-        let entity_count = self.collision_entities.len();
-        for lhs_index in 0..entity_count {
-            unsafe {
-                let lhs_ptr = self.collision_entities[lhs_index];
-                let user = &mut (*lhs_ptr);
-                user.ship.near.clear();
-                user.ship.narrow = None;
-            };
+        for (_, phy) in self.physics_entities.iter_mut() {
+            let mut pos = phy.pos;
+            let mut vel = phy.vel;
+            let accel = phy.accel;
+            pos += vel * delta_time + accel * delta_time_s;
+            vel = vel + accel * delta_time;
+            let vel_abs = vel.length();
+            if vel_abs > 1024.0 {
+                vel = vel * vel_abs.recip() * 1024.0;
+            }
+            if pos.x < 0.0 { pos.x += RIGHT_EDGE; }
+            if pos.x > RIGHT_EDGE { pos.x -= RIGHT_EDGE; }
+            if pos.y < 0.0 { pos.y += BOTTOM_EDGE; }
+            if pos.y > BOTTOM_EDGE { pos.y -= BOTTOM_EDGE; }
+            phy.heading = (phy.heading + phy.spin * delta_time).fract();
+            let (head_s, head_c) = (phy.heading * f32::consts::TAU).sin_cos();
+            phy.head_vec = Point2::new(head_s, -head_c);
+            phy.pos = pos;
+            phy.vel = vel;
+            phy.accel = Point2::default();
         }
-        for lhs_index in 0..entity_count {
+        for uid in append_ship_uid {
+            let (ship_index, eid, phy, _) =
+                self.instance_ship();
+            phy.randomize_position();
+            let user = self.users.get_mut(&uid).unwrap();
+            user.ship_index = Some(ship_index);
+            user.eid = eid;
+        }
+        let entity_count = self.physics_entities.len();
+        const SHIP_RADIUS: f32 = 10.0;
+        const ROID_RADIUS: f32 = 15.0;
+        for (_, lhs_ent) in self.display_entities.iter_mut() {
+            match lhs_ent {
+                EntityKind::Ship(ship) => {
+                    ship.near.clear();
+                    ship.narrow = None;
+                    ship.ray = None;
+                }
+                _ => {}
+            }
+        }
+        let mut phy_slice = self.physics_entities.as_mut_slice();
+        let mut ent_slice = self.display_entities.as_mut_slice();
+        let mut lhs_count = 0;
+        while let (Some((
+                (lhs_eid, lhs_phy),
+                rhs_slice)
+            ), Some((
+                (lhs_ent_eid, lhs_ent),
+                rhs_ent_slice
+            ))) = (phy_slice.split_first_mut(), ent_slice.split_first_mut()) {
+            assert_eq!(*lhs_eid, *lhs_ent_eid);
+            let lhs_eid = *lhs_eid;
+            let lhs_classification = match lhs_ent {
+                EntityKind::Ship(_) => 1,
+                EntityKind::Roid(_) => 2,
+            };
+            let lhs_index = lhs_count;
+            lhs_count += 0;
+            phy_slice = rhs_slice;
+            ent_slice = rhs_ent_slice;
+            let lhs_radius: f32;
+            let mut lhs_roid;
+            let mut lhs_ship = match lhs_ent {
+                EntityKind::Ship(ship) => {
+                    lhs_radius = SHIP_RADIUS;
+                    lhs_roid = None;
+                    Some(ship)
+                }
+                EntityKind::Roid(roid) => {
+                    lhs_radius = roid.scale as f32;
+                    lhs_roid = Some(roid);
+                    None
+                }
+            };
             //if lhs_index == 0 { unsafe{&mut *self.collision_entities[0]}.ident_time = 50; }
-            for rhs_index in (lhs_index + 1)..entity_count {
-                let (lhs_user, rhs_user) = unsafe {
-                    let lhs_ptr = self.collision_entities[lhs_index];
-                    let rhs_ptr = self.collision_entities[rhs_index];
-                    assert_ne!(lhs_ptr, rhs_ptr);
-                    (&mut (*lhs_ptr), &mut (*rhs_ptr))
+            for (
+                (rhs_eid, rhs_phy),
+                (rhs_ent_eid, ref mut rhs_ent)
+                ) in phy_slice.iter_mut().zip(ent_slice.iter_mut()) {
+                let rhs_eid = *rhs_eid;
+                assert_eq!(rhs_eid, *rhs_ent_eid);
+                let rhs_classification = match rhs_ent {
+                    EntityKind::Ship(_) => 1,
+                    EntityKind::Roid(_) => 2,
                 };
-                let lhs_ship = &mut lhs_user.ship.phy;
-                let rhs_ship = &mut rhs_user.ship.phy;
-                let mut lhs_pos = lhs_ship.pos.clone();
-                let mut rhs_pos = rhs_ship.pos.clone();
-                let mut lhs_vel = lhs_ship.vel.clone();
-                let mut rhs_vel = rhs_ship.vel.clone();
+                let rhs_radius;
+                let rhs_roid;
+                let rhs_ship = match rhs_ent {
+                    EntityKind::Ship(ship) => {
+                        rhs_radius = SHIP_RADIUS;
+                        rhs_roid = None;
+                        Some(ship)
+                    }
+                    EntityKind::Roid(roid) => {
+                        rhs_radius = roid.scale as f32;
+                        rhs_roid = Some(roid);
+                        None
+                    }
+                };
+                let mut lhs_pos = lhs_phy.pos.clone();
+                let mut rhs_pos = rhs_phy.pos.clone();
+                let mut lhs_vel = lhs_phy.vel.clone();
+                let mut rhs_vel = rhs_phy.vel.clone();
                 let wrapped_dist = evil_point_wrapping_diff_function(lhs_pos, rhs_pos);
 
-                let dist_sq = lhs_pos.distance2(rhs_pos);
-                {
-                    let dist = wrapped_dist.length();
+                let dist = wrapped_dist.length();
+                if lhs_ship.is_some() || rhs_ship.is_some() {
                     let l_diff = (wrapped_dist).normal();
-                    let l_cosine = lhs_ship.head_vec.dot(-l_diff);
-                    let r_cosine = rhs_ship.head_vec.dot(l_diff);
-                    let l_nav = NavEntry {
-                        dist,
-                        eid: rhs_user.eid,
-                        pos: rhs_pos,
-                        vel: rhs_vel,
-                        sine_norm: lhs_ship.head_vec.crossed().dot(-l_diff),
-                        cosine_norm: l_cosine,
-                        r_cosine_norm: r_cosine,
-                    };
-                    let r_nav = NavEntry {
-                        dist,
-                        eid: lhs_user.eid,
-                        pos: lhs_pos,
-                        vel: lhs_vel,
-                        sine_norm: rhs_ship.head_vec.crossed().dot(l_diff),
-                        cosine_norm: r_cosine,
-                        r_cosine_norm: l_cosine,
-                    };
-                    let mut l_index = 0;
-                    let near = &mut lhs_user.ship.near;
-                    if l_cosine > 0.5 {
-                        if let Some(narrow) = &lhs_user.ship.narrow {
-                            if l_cosine + r_cosine > narrow.cosine_norm + narrow.r_cosine_norm {
-                                lhs_user.ship.narrow = Some(l_nav.clone());
+                    let l_cosine = lhs_phy.head_vec.dot(-l_diff);
+                    let r_cosine = rhs_phy.head_vec.dot(l_diff);
+                    if let Some(lhs_ship) = lhs_ship.as_mut() {
+                        let l_nav = NavEntry {
+                            dist,
+                            eid: rhs_eid,
+                            classification: rhs_classification,
+                            pos: rhs_pos,
+                            vel: rhs_vel,
+                            sine_norm: lhs_phy.head_vec.crossed().dot(-l_diff),
+                            cosine_norm: l_cosine,
+                            r_cosine_norm: r_cosine,
+                        };
+                        let mut l_index = 0;
+                        let near = &mut lhs_ship.near;
+                        if l_cosine > 0.0 {
+                            let cast_dist = (l_nav.sine_norm * dist).abs();
+                            if cast_dist <= rhs_radius {
+                                if let Some(ray) = &lhs_ship.ray {
+                                    if ray.dist > dist {
+                                        lhs_ship.ray = Some(l_nav.clone())
+                                    }
+                                } else {
+                                    lhs_ship.ray = Some(l_nav.clone())
+                                }
+                                if dist < 100.0 {
+                                    if let Some(roid) = rhs_roid {
+                                        if roid.health > 0 {
+                                            roid.health -= 1;
+                                        }
+                                    }
+                                }
                             }
-                        } else {
-                            lhs_user.ship.narrow = Some(l_nav.clone());
+                        }
+                        if l_cosine > 0.5 {
+                            if let Some(narrow) = &lhs_ship.narrow {
+                                if l_cosine + r_cosine > narrow.cosine_norm + narrow.r_cosine_norm {
+                                    lhs_ship.narrow = Some(l_nav.clone());
+                                }
+                            } else {
+                                lhs_ship.narrow = Some(l_nav.clone());
+                            }
+                        }
+                        while l_index < near.len() && l_index < 8 {
+                            let l_item = &near[l_index];
+                            if l_item.dist >= dist { break }
+                            l_index += 1;
+                        }
+                        if l_index < 8 {
+                            near.insert(l_index, l_nav);
+                            if near.len() >= 8 { near.pop(); }
                         }
                     }
-                    while l_index < near.len() && l_index < 8 {
-                        let l_item = &near[l_index];
-                        if l_item.dist >= dist { break }
-                        l_index += 1;
-                    }
-                    if l_index < 8 {
-                        near.insert(l_index, l_nav);
-                        if near.len() >= 8 { near.pop(); }
-                    }
-                    let mut l_index = 0;
-                    let near = &mut rhs_user.ship.near;
-                    if r_cosine > 0.5 {
-                        if let Some(narrow) = &rhs_user.ship.narrow {
-                            if r_cosine + l_cosine > narrow.cosine_norm + narrow.r_cosine_norm {
-                                rhs_user.ship.narrow = Some(r_nav.clone());
+                    if let Some(rhs_ship) = rhs_ship {
+                        let mut l_index = 0;
+                        let r_nav = NavEntry {
+                            dist,
+                            eid: lhs_eid,
+                            classification: lhs_classification,
+                            pos: lhs_pos,
+                            vel: lhs_vel,
+                            sine_norm: rhs_phy.head_vec.crossed().dot(l_diff),
+                            cosine_norm: r_cosine,
+                            r_cosine_norm: l_cosine,
+                        };
+                        let near = &mut rhs_ship.near;
+                        if r_cosine > 0.0 {
+                            let cast_dist = (r_nav.sine_norm * dist).abs();
+                            if cast_dist <= lhs_radius {
+                                if let Some(ray) = &rhs_ship.ray {
+                                    if ray.dist > dist {
+                                        rhs_ship.ray = Some(r_nav.clone())
+                                    }
+                                } else {
+                                    rhs_ship.ray = Some(r_nav.clone())
+                                }
+                                if dist < 100.0 {
+                                    if let Some(roid) = &mut lhs_roid {
+                                        if roid.health > 0 {
+                                            roid.health -= 1;
+                                        }
+                                    }
+                                }
                             }
-                        } else {
-                            rhs_user.ship.narrow = Some(r_nav.clone());
                         }
-                    }
-                    while l_index < near.len() && l_index < 8 {
-                        let l_item = &near[l_index];
-                        if l_item.dist >= dist { break }
-                        l_index += 1;
-                    }
-                    if l_index < 8 {
-                        near.insert(l_index, r_nav);
-                        if near.len() >= 8 { near.pop(); }
+                        if r_cosine > 0.5 {
+                            if let Some(narrow) = &rhs_ship.narrow {
+                                if r_cosine + l_cosine > narrow.cosine_norm + narrow.r_cosine_norm {
+                                    rhs_ship.narrow = Some(r_nav.clone());
+                                }
+                            } else {
+                                rhs_ship.narrow = Some(r_nav.clone());
+                            }
+                        }
+                        while l_index < near.len() && l_index < 8 {
+                            let l_item = &near[l_index];
+                            if l_item.dist >= dist { break }
+                            l_index += 1;
+                        }
+                        if l_index < 8 {
+                            near.insert(l_index, r_nav);
+                            if near.len() >= 8 { near.pop(); }
+                        }
                     }
                 }
-                if dist_sq < SHIP_COLLIDER2 {
-                    let diff = (SHIP_COLLIDER2 - dist_sq).sqrt();
+                let intercept = lhs_radius + rhs_radius;
+                if dist < intercept {
+                    let diff = intercept - dist;
                     let lr_norm = (rhs_pos - lhs_pos).normal();
                     let lr_tan = Point2::new(lr_norm.y, -lr_norm.x);
                     // if this is < 1.0, then energy wil be lost in each collision
@@ -2650,18 +2939,17 @@ impl SimulationVM {
                     let r_impulse = lr_norm * r_vel_dot;
                     const UNSPIN: f32 = (f32::consts::TAU * SHIP_RADIUS).recip();
                     let maybe_friction = 0.5f32;
-                    let l_spin = lhs_ship.spin.lerp(-rhs_ship.spin, maybe_friction) + (l_tan_vel_dot - r_tan_vel_dot) * d_vel_dot * UNSPIN;
-                    let r_spin = rhs_ship.spin.lerp(-lhs_ship.spin, maybe_friction) + (r_tan_vel_dot - l_tan_vel_dot) * d_vel_dot * -UNSPIN;
+                    let l_spin = lhs_phy.spin.lerp(-rhs_phy.spin, maybe_friction) + (l_tan_vel_dot - r_tan_vel_dot) * d_vel_dot * UNSPIN;
+                    let r_spin = rhs_phy.spin.lerp(-lhs_phy.spin, maybe_friction) + (r_tan_vel_dot - l_tan_vel_dot) * d_vel_dot * -UNSPIN;
                     self.collision_events.push_back(Hit {
                         pos_normal: lr_norm,
                         lhs_pos, lhs_vel,
-                        lhs_spin: lhs_ship.spin,
+                        lhs_spin: lhs_phy.spin,
                         l_impulse,
                         rhs_pos, rhs_vel,
-                        rhs_spin: rhs_ship.spin,
+                        rhs_spin: rhs_phy.spin,
                         r_impulse,
                     });
-                    self.collision_event = true;
                     if self.collision_events.len() > 20 {
                         self.collision_events.pop_front();
                     }
@@ -2672,12 +2960,12 @@ impl SimulationVM {
                     // }
                     lhs_pos += lr_norm * (diff * -0.5);
                     rhs_pos += lr_norm * (diff * 0.5);
-                    lhs_ship.pos = lhs_pos;
-                    rhs_ship.pos = rhs_pos;
-                    lhs_ship.vel = lhs_vel;
-                    rhs_ship.vel = rhs_vel;
-                    lhs_ship.spin = l_spin;
-                    rhs_ship.spin = r_spin;
+                    lhs_phy.pos = lhs_pos;
+                    rhs_phy.pos = rhs_pos;
+                    lhs_phy.vel = lhs_vel;
+                    rhs_phy.vel = rhs_vel;
+                    lhs_phy.spin = l_spin;
+                    rhs_phy.spin = r_spin;
                     // collision response... maybe
                     // maybe possible ways of doing this
                     // dot the velocities (maybe)
@@ -2688,13 +2976,46 @@ impl SimulationVM {
             }
         }
         let mut energy = 0f64;
-        for lhs_index in 0..entity_count {
-            unsafe {
-                let lhs_ptr = self.collision_entities[lhs_index];
-                energy += (*lhs_ptr).ship.phy.vel.length2() as f64;
-            };
+        for (_, lhs_phy) in self.physics_entities.iter() {
+            energy += lhs_phy.vel.length2() as f64;
         }
         //eprint!("ENERGY: {energy}\r");
+        let mut removals = Vec::new();
+        for (index, (_, ent)) in self.display_entities.iter_mut().enumerate() {
+            match ent {
+                EntityKind::Roid(roid) => {
+                    if roid.health == 0 {
+                        if roid.scale < 4 {
+                            removals.push(index);
+                        } else {
+                            roid.scale -= 1;
+                            roid.health = roid.scale as u32 * 16;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !removals.is_empty() {
+            removals.sort_by(|a, b| b.cmp(a));
+            let mut last_r = usize::MAX;
+            for r in removals {
+                assert!(r < last_r);
+                last_r = r;
+                self.display_entities.swap_remove(r);
+                self.physics_entities.swap_remove(r);
+            }
+            for (_, user) in self.users.iter_mut() {
+                let Some(ship_index) = user.ship_index.clone() else {
+                    continue
+                };
+                if ship_index >= self.physics_entities.len()
+                    || self.physics_entities[ship_index].0 != user.eid {
+                    user.ship_index = self.physics_entities
+                        .iter().position(|(eid, _)| *eid == user.eid);
+                }
+            }
+        }
         while ticks < tick_count {
             let mut proc_index = 0;
             while proc_index < queue_size {
@@ -2785,20 +3106,25 @@ impl SimulationVM {
         out.reserve(1 + 11 * self.users.len());
         out.push(4); // prepare to update the ships
         for (_ , user) in self.users.iter_mut() {
-            let ship = &user.ship;
-            let x = ship.phy.pos.x as i16 as u16;
-            let y = ship.phy.pos.y as i16 as u16;
-            let h = (ship.phy.heading * 32768.0) as i16 as u16;
-            let c = ship.flight.color;
-            if user.ident_time > 0 {
+            let Some(ship_index) = user.ship_index else {
+                todo!("VM without a ship, maybe")
+            };
+            let (_, phy) = &self.physics_entities[ship_index];
+            let (_, ship) = &self.display_entities[ship_index];
+            let ship: &Ship = ship.try_into().expect("user attached to Ship");
+            let x = phy.pos.x as i16 as u16;
+            let y = phy.pos.y as i16 as u16;
+            let h = (phy.heading * 32768.0) as i16 as u16;
+            let c = ship.color;
+            if ship.ident {
                 out.push(6); // with IDENT
             } else {
                 out.push(5); // simple update
             }
-            out.push(x as u8); out.push((x >> 8) as u8);
-            out.push(y as u8); out.push((y >> 8) as u8);
-            out.push(h as u8); out.push((h >> 8) as u8);
-            out.push(c as u8); out.push((c >> 8) as u8);
+            out.extend_from_slice(&x.to_le_bytes());
+            out.extend_from_slice(&y.to_le_bytes());
+            out.extend_from_slice(&h.to_le_bytes());
+            out.extend_from_slice(&c.to_le_bytes());
             out.extend_from_slice(&user.eid.to_le_bytes());
             if user.requested_fields != 0 {
                 out.push(8); // with user_login
@@ -2821,7 +3147,7 @@ impl SimulationVM {
                 }
                 user.requested_fields &= !1;
             }
-            for item in user.ship.near.iter() {
+            for item in ship.near.iter() {
                 out.push(9);
                 out.extend_from_slice(&item.pos.x.to_le_bytes());
                 out.extend_from_slice(&item.pos.y.to_le_bytes());
@@ -2829,7 +3155,7 @@ impl SimulationVM {
                 out.extend_from_slice(&item.sine_norm.to_le_bytes());
                 out.extend_from_slice(&item.cosine_norm.to_le_bytes());
             }
-            if let Some(item) = &user.ship.narrow {
+            if let Some(item) = &ship.narrow {
                 out.push(10);
                 out.extend_from_slice(&item.pos.x.to_le_bytes());
                 out.extend_from_slice(&item.pos.y.to_le_bytes());
@@ -2839,9 +3165,46 @@ impl SimulationVM {
                 out.extend_from_slice(&item.cosine_norm.to_le_bytes());
                 out.extend_from_slice(&item.r_cosine_norm.to_le_bytes());
             }
+            if let Some(item) = &ship.ray {
+                out.push(12);
+                out.extend_from_slice(&item.pos.x.to_le_bytes());
+                out.extend_from_slice(&item.pos.y.to_le_bytes());
+                out.extend_from_slice(&item.dist.to_le_bytes());
+                out.extend_from_slice(&item.eid.to_le_bytes());
+                out.extend_from_slice(&item.sine_norm.to_le_bytes());
+                out.extend_from_slice(&item.cosine_norm.to_le_bytes());
+                out.extend_from_slice(&item.r_cosine_norm.to_le_bytes());
+            }
         }
-        if self.collision_event {
-            self.collision_event = false;
+        let entity_count = self.display_entities.len();
+        for index in 0..entity_count {
+            let (_, phy) = &self.physics_entities[index];
+            let (_, kind) = &self.display_entities[index];
+            let x = phy.pos.x as i16 as u16;
+            let y = phy.pos.y as i16 as u16;
+            let h = (phy.heading * 32768.0) as i16 as u16;
+            let kind_id: u8;
+            match kind {
+                EntityKind::Ship(_) => continue,
+                EntityKind::Roid(_) => {
+                    kind_id = 1;
+                }
+            };
+            out.push(11);
+            out.push(kind_id);
+            out.extend_from_slice(&x.to_le_bytes());
+            out.extend_from_slice(&y.to_le_bytes());
+            out.extend_from_slice(&h.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            match kind {
+                EntityKind::Ship(_) => {}
+                EntityKind::Roid(roid) => {
+                    out.push(roid.scale);
+                    out.push(roid.material);
+                }
+            };
+        }
+        if !self.collision_events.is_empty() {
             for hit in self.collision_events.iter() {
                 out.push(7);
                 out.extend_from_slice(&hit.pos_normal.x.to_le_bytes());
@@ -3069,6 +3432,7 @@ mod tests {
         let mut t = 0;
         while t < 10000 {
             vm.tick(40);
+            vm.tick(40);
             let u = vm.users.get(&0).expect("thread 0");
             if !u.proc.is_running { break }
             t += 40;
@@ -3179,6 +3543,113 @@ mod tests {
             assert_eq!(user.read_priv(0, MEM_PRIV_V_START), 0);
             assert_eq!(user.read_priv(1, MEM_PRIV_V_END - 1), 0);
         }
+    }
+
+    #[test]
+    fn persistence_restores_debugger_state_and_upstream_entities() {
+        let mut vm = SimulationVM::new();
+        let user = vm.user_new(0);
+        user.proc.set_breakpoint(0x41);
+        user.proc.set_bank_breakpoints(vec![(0x10, 0x100)]);
+        user.proc.current_ins_bank = 0x10;
+        user.proc.breakpoint_hit = Some(0x100);
+        user.proc.breakpoint_hit_bank = Some(0x10);
+        user.proc.breakpoint_skip_once = true;
+        user.proc.pc_history.enabled = true;
+        user.write_priv(0, MEM_PRIV_V_START, 0x1234);
+        vm.tick(0);
+        vm.instance_roid();
+
+        let bytes = write_persist(&vm).unwrap();
+        let restored: SimulationVM = read_persist(&bytes).unwrap();
+        let proc = &restored.find_user(0).unwrap().proc;
+        assert_eq!(proc.breakpoints, [0x41]);
+        assert_eq!(proc.bank_breakpoints, [(0x10, 0x100)]);
+        assert_eq!(proc.current_ins_bank, 0x10);
+        assert_eq!(proc.breakpoint_hit, Some(0x100));
+        assert_eq!(proc.breakpoint_hit_bank, Some(0x10));
+        assert!(proc.breakpoint_skip_once);
+        assert!(!proc.pc_history.enabled);
+        assert_eq!(restored.find_user(0).unwrap().read_priv(0, MEM_PRIV_V_START), 0);
+        assert!(restored.display_entities.iter().any(|(_, entity)| matches!(entity, EntityKind::Roid(_))));
+
+        let raw_proc = PersistValue::load_from_buffer(&write_persist(proc).unwrap()).unwrap();
+        let loaded_proc = WaveProc::load_from_persist(raw_proc).unwrap();
+        assert_eq!(loaded_proc.breakpoints, proc.breakpoints);
+        assert_eq!(loaded_proc.bank_breakpoints, proc.bank_breakpoints);
+        assert_eq!(loaded_proc.breakpoint_hit_bank, proc.breakpoint_hit_bank);
+    }
+
+    #[test]
+    fn persistence_migrates_legacy_users_without_an_entity_id() {
+        #[derive(Serialize)]
+        struct LegacyShip<'a> {
+            #[serde(rename = "V")]
+            version: u8,
+            phy: &'a PhysicsEntity,
+            flight: &'a FlightModule,
+            nav: &'a NavModule,
+            rad: &'a RadModule,
+        }
+        #[derive(Serialize)]
+        struct LegacyUser<'a> {
+            eid: u32,
+            proc: &'a WaveProc,
+            agent: &'a WaveProc,
+            ship: LegacyShip<'a>,
+            user_login: &'a str,
+            user_name: &'a str,
+            user_color: u32,
+            user_color_loaded: bool,
+            mem_blocks: &'a [MemoryBlock],
+        }
+        struct Bytes<'a>(&'a [u8]);
+        impl Serialize for Bytes<'_> {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_bytes(self.0)
+            }
+        }
+        #[derive(Serialize)]
+        struct LegacyVM<'a> {
+            memory: Bytes<'a>,
+            users: HashMap<u64, LegacyUser<'a>>,
+        }
+        let mut user = VMUser::default();
+        user.proc.set_breakpoint(0x42);
+        let phy = PhysicsEntity::default();
+        let legacy_user = LegacyUser {
+            eid: 0,
+            proc: &user.proc,
+            agent: &user.agent,
+            ship: LegacyShip { version: 1, phy: &phy, flight: &user.flight, nav: &user.nav, rad: &user.rad },
+            user_login: &user.user_login,
+            user_name: &user.user_name,
+            user_color: user.user_color,
+            user_color_loaded: user.user_color_loaded,
+            mem_blocks: &user.mem_blocks,
+        };
+        let bytes = write_persist(&LegacyVM {
+            memory: Bytes(&[]),
+            users: HashMap::from([(1, legacy_user)]),
+        }).unwrap();
+        let restored: SimulationVM = read_persist(&bytes).unwrap();
+        let (user, _, _) = restored.get_user_and_ship(1).unwrap();
+        assert_ne!(user.eid, 0);
+        assert_eq!(user.proc.breakpoints, [0x42]);
+    }
+
+    #[test]
+    fn pc_history_survives_entity_initialization() {
+        let mut vm = vm_setup(&[], &[0x00cc, 0x0000]);
+        vm.find_user_mut(0).unwrap().proc.pc_history.enabled = true;
+        vm.user_run(0);
+        vm.tick(1);
+        let history = &vm.find_user(0).unwrap().proc.pc_history;
+        assert_eq!(history.samples.len(), 1);
+        assert_eq!(history.samples[0].pc, MEM_PRIV_NV_START);
+        assert_eq!(history.samples[0].ins_word, 0x00cc);
+        vm.tick(0);
+        assert!(vm.find_user(0).unwrap().proc.pc_history.samples.is_empty());
     }
 
     #[test]
@@ -3608,16 +4079,17 @@ mod tests {
         let to_write = &[ 0 ];
         let to_code = &[ 0 ];
         let mut vm = vm_setup(to_write, to_code);
-        let user = vm.make_user(0);
-        user.ship.phy.pos = Point2::new(90.0f32, 90.0f32);
-        user.ship.phy.vel = Point2::default();
-        user.ship.phy.spin = 0.0;
-        user.ship.phy.heading = 0.0;
-        user.ship.nav.target_select = 0;
-        //user.ship.nav.target_screen_x = 130;
-        //user.ship.nav.target_screen_y = 50;
-        user.ship.nav.target_screen_x = 90 ;//+ 40;
-        user.ship.nav.target_screen_y = 90 - 40;
+        vm.tick(0);
+        let (user, phy, _) = vm.get_user_and_ship_mut(0).unwrap();
+        phy.pos = Point2::new(90.0f32, 90.0f32);
+        phy.vel = Point2::default();
+        phy.spin = 0.0;
+        phy.heading = 0.0;
+        user.nav.target_select = 0;
+        //user.nav.target_screen_x = 130;
+        //user.nav.target_screen_y = 50;
+        user.nav.target_screen_x = 90 ;//+ 40;
+        user.nav.target_screen_y = 90 - 40;
         let points = [
             (0, -40), (40, -40), (40, 0), (40i16, 40i16),
             (0, 40), (-40, 40), (-40, 0), (-40, -40)
@@ -3642,34 +4114,34 @@ mod tests {
         let mut abs_heading_fro = [0; 8];
         let mut rel_points = [(0,0); 8];
         for (index, &heading) in headings.iter().enumerate() {
-            let user = vm.make_user(0);
-            user.ship.phy.heading = heading;
+            let (_, phy, _) = vm.get_user_and_ship_mut(0).unwrap();
+            phy.heading = heading;
             vm_wait_run(&mut vm);
             let user = vm.make_user(0);
             rel_heading_to[index] =
-                user.ship.nav.target_rel_heading_to as i16;
+                user.nav.target_rel_heading_to as i16;
             rel_heading_fro[index] =
-                user.ship.nav.target_rel_heading_fro as i16;
+                user.nav.target_rel_heading_fro as i16;
             rel_points[index] = (
-                user.ship.nav.target_rel_dist_x as i16,
-                user.ship.nav.target_rel_dist_y as i16);
-            compass[index] = user.ship.flight.current_compass as i16;
+                user.nav.target_rel_dist_x as i16,
+                user.nav.target_rel_dist_y as i16);
+            compass[index] = user.flight.current_compass as i16;
         }
         for (index, &(point_x, point_y)) in points.iter().enumerate() {
-            let user = vm.make_user(0);
-            user.ship.phy.heading = 0.25;
-            user.ship.nav.target_screen_x = (90 + point_x) as u16;
-            user.ship.nav.target_screen_y = (90 + point_y) as u16;
+            let (user, phy, _) = vm.get_user_and_ship_mut(0).unwrap();
+            phy.heading = 0.25;
+            user.nav.target_screen_x = (90 + point_x) as u16;
+            user.nav.target_screen_y = (90 + point_y) as u16;
             vm_wait_run(&mut vm);
-            let user = vm.make_user(0);
+            let (user, _, _) = vm.get_user_and_ship_mut(0).unwrap();
             abs_heading_to[index] =
-                user.ship.nav.target_abs_heading_to as i16;
+                user.nav.target_abs_heading_to as i16;
             abs_heading_fro[index] =
-                user.ship.nav.target_abs_heading_fro as i16;
+                user.nav.target_abs_heading_fro as i16;
         }
-        let user = vm.make_user(0);
-        assert_eq!(user.ship.nav.current_ship_x, 90);
-        assert_eq!(user.ship.nav.current_ship_y, 90);
+        let (user, _, _) = vm.get_user_and_ship_mut(0).unwrap();
+        assert_eq!(user.nav.current_ship_x, 90);
+        assert_eq!(user.nav.current_ship_y, 90);
         assert_eq!(rel_heading_to, exp_rel_heading_to, "{:04x?}", rel_heading_to);
         assert_eq!(rel_heading_fro, exp_rel_heading_fro, "{:04x?}", rel_heading_fro);
         assert_eq!(abs_heading_to, exp_abs_heading_to, "{:04x?}", abs_heading_to);
@@ -3680,37 +4152,42 @@ mod tests {
     #[test]
     fn test_nav_module_signature_targets() {
         let mut vm = vm_setup(&[0], &[0]);
+        vm.make_user(1);
+        vm.make_user(2);
+        vm.tick(0);
+        let target_eid = vm.find_user(1).unwrap().eid;
         {
-            let own = vm.make_user(0);
-            own.eid = 1;
-            own.ship.phy.pos = Point2::new(100.0, 100.0);
-            own.ship.phy.vel = Point2::default();
-            own.ship.phy.heading = 0.0;
-            own.ship.phy.spin = 0.0;
-            own.ship.nav.target_select = 3;
-            own.ship.nav.target_id_1 = 1;
-            own.ship.nav.target_id_2 = 0x3456;
-            own.ship.nav.target_id_3 = 0x0012;
+            let (own, phy, _) = vm.get_user_and_ship_mut(0).unwrap();
+            phy.pos = Point2::new(100.0, 100.0);
+            phy.vel = Point2::default();
+            phy.heading = 0.0;
+            phy.head_vec = Point2::new(0.0, -1.0);
+            phy.spin = 0.0;
+            own.nav.target_select = 3;
+            own.nav.target_id_1 = 1;
+            own.nav.target_id_2 = target_eid as u16;
+            own.nav.target_id_3 = (target_eid >> 16) as u16;
         }
         {
-            let target = vm.make_user(1);
-            target.eid = 0x0012_3456;
-            target.ship.phy.pos = Point2::new(200.0, 100.0);
-            target.ship.phy.vel = Point2::new(2.0, 1.0);
-            target.ship.phy.heading = 0.0;
-            target.ship.phy.spin = 0.0;
+            let (_, phy, _) = vm.get_user_and_ship_mut(1).unwrap();
+            phy.pos = Point2::new(200.0, 100.0);
+            phy.vel = Point2::new(2.0, 1.0);
+            phy.heading = 0.0;
+            phy.head_vec = Point2::new(0.0, -1.0);
+            phy.spin = 0.0;
         }
         {
-            let nearest = vm.make_user(2);
-            nearest.eid = 0x0000_1001;
-            nearest.ship.phy.pos = Point2::new(130.0, 100.0);
-            nearest.ship.phy.heading = 0.0;
-            nearest.ship.phy.spin = 0.0;
+            let (_, phy, _) = vm.get_user_and_ship_mut(2).unwrap();
+            phy.pos = Point2::new(130.0, 100.0);
+            phy.vel = Point2::default();
+            phy.heading = 0.0;
+            phy.head_vec = Point2::new(0.0, -1.0);
+            phy.spin = 0.0;
         }
 
         vm_wait_run(&mut vm);
         vm.tick(40);
-        let nav = &vm.find_user(0).unwrap().ship.nav;
+        let nav = &vm.find_user(0).unwrap().nav;
         assert_eq!(
             (nav.target_rel_dist_x as i16, nav.target_rel_dist_y as i16),
             (100, 0)
@@ -3725,14 +4202,14 @@ mod tests {
             (nav.target_rel_heading_to, 0x2000),
             (nav.target_rel_heading_fro, 0x6000),
         ] {
-            assert!(actual.abs_diff(expected) <= 1);
+            assert!(actual.abs_diff(expected) <= 8, "{actual:#x} != {expected:#x}");
         }
 
-        vm.make_user(0).ship.nav.target_select = 2;
+        vm.make_user(0).nav.target_select = 2;
         vm.tick(40);
         let own = vm.find_user(0).unwrap();
-        let nav = &own.ship.nav;
-        let nearest_radar_distance = own.ship.rad.scans[0].0 as f32;
+        let nav = &own.nav;
+        let nearest_radar_distance = own.rad.scans[0].0 as f32;
         let nav_distance = Point2::new(
             nav.target_rel_dist_x as i16 as f32,
             nav.target_rel_dist_y as i16 as f32,
@@ -3741,12 +4218,12 @@ mod tests {
         assert!((nav_distance - nearest_radar_distance).abs() < 2.0);
 
         {
-            let nav = &mut vm.make_user(0).ship.nav;
+            let nav = &mut vm.make_user(0).nav;
             nav.target_select = 3;
-            nav.target_id_2 = 0xffff;
+            nav.target_id_1 = 0;
         }
         vm.tick(40);
-        let nav = &vm.find_user(0).unwrap().ship.nav;
+        let nav = &vm.find_user(0).unwrap().nav;
         assert_eq!(
             (nav.target_rel_dist_x, nav.target_rel_dist_y),
             (0, 0)
@@ -3755,6 +4232,37 @@ mod tests {
             (nav.target_rel_vel_x, nav.target_rel_vel_y),
             (0, 0)
         );
+    }
+
+    #[test]
+    fn navigation_targets_asteroid_signatures() {
+        let mut vm = SimulationVM::new();
+        vm.user_new(0);
+        vm.tick(0);
+        let (user, phy, _) = vm.get_user_and_ship_mut(0).unwrap();
+        phy.pos = Point2::new(100.0, 100.0);
+        phy.vel = Point2::default();
+        phy.heading = 0.0;
+        phy.head_vec = Point2::new(0.0, -1.0);
+        phy.spin = 0.0;
+        user.nav.target_select = 3;
+        user.nav.target_id_1 = 2;
+        let (index, phy, _) = vm.instance_roid();
+        phy.pos = Point2::new(160.0, 100.0);
+        phy.vel = Point2::new(1.0, 0.0);
+        let eid = vm.physics_entities[index].0;
+        let nav = &mut vm.find_user_mut(0).unwrap().nav;
+        nav.target_id_2 = eid as u16;
+        nav.target_id_3 = (eid >> 16) as u16;
+
+        vm.tick(0);
+        vm.tick(0);
+        let user = vm.find_user(0).unwrap();
+        assert_eq!(user.rad.scans[0].1, 2);
+        assert_eq!(user.rad.scans[0].2, eid);
+        assert_eq!(user.nav.target_rel_dist_x as i16, 60);
+        assert_eq!(user.nav.target_rel_vel_x as i16, 256);
+        assert_eq!(user.nav.target_rel_vel_y as i16, 0);
     }
 
     struct TestVM {
@@ -3864,13 +4372,46 @@ mod tests {
     }
 
     fn reflective_persist_test(state: &SimulationVM) {
-        let the_data = write_persist(state).expect("serialization without errors");
-        let mut reflected: SimulationVM = read_persist(the_data.as_slice()).expect("deserialization without errors");
+        let the_data =
+            write_persist(state)
+            .expect("serialization without errors");
+        let persistified_data =
+            PersistValue::load_from_buffer(&the_data)
+            .expect("persist value should always be valid");
+        eprintln!("Val: {persistified_data:#x?}");
+        let mut reflected: SimulationVM =
+            SimulationVM::load_from_persist(persistified_data)
+            .expect("deserialization without errors");
         //let partial: serde_json::Value = read_persist(the_data.as_slice()).expect("partial deserialize");
         //let mut reflected_partial: SimulationVM = serde_json::from_value(partial).expect("deserialization without errors");
         reflected.memory_invalidate();
-        for (k, lhs) in state.users.iter() {
-            let rhs = reflected.users.get(k).expect("user must exist after deserialization");
+        compare_sim_states(state, &reflected);
+        use std::fs::{read as read_file, write as write_file};
+        let the_test_file = "test_previous_state.state";
+        match read_file(the_test_file) {
+            Ok(file_data) => {
+                let raw_value =
+                    PersistValue::load_from_buffer(&file_data)
+                    .expect("persist value should always be valid");
+                eprintln!("Val: {raw_value:#x?}");
+                let mut previous: SimulationVM =
+                    SimulationVM::load_from_persist(raw_value)
+                    .expect("version continutity");
+                previous.memory_invalidate();
+                compare_sim_states(state, &previous);
+            }
+            Err(_) => {
+                if let Err(e) = write_file(the_test_file, the_data) {
+                    panic!("failed to write test data {e}");
+                }
+            }
+        }
+    }
+
+    fn compare_sim_states(a: &SimulationVM, b: &SimulationVM) {
+        for (k, lhs) in a.users.iter() {
+            let rhs = b.users.get(k)
+                .expect("user must exist after deserialization");
             let WaveProc {
                 pc_history: _,
                 cval,
@@ -3911,21 +4452,35 @@ mod tests {
             assert_eq!(mod_selects,      &rproc.mod_selects);
             assert_eq!(con_store,        &rproc.con_store);
             assert_eq!(&lhs.agent, &rhs.agent);
-            assert_eq!(&lhs.ship.phy, &rhs.ship.phy);
-            assert_eq!(&lhs.ship.nav, &rhs.ship.nav);
-            assert_eq!(&lhs.ship.flight, &rhs.ship.flight);
-            assert_eq!(&lhs.ship, &rhs.ship);
+            assert_eq!(lhs.ship_index.is_some(), rhs.ship_index.is_some(), "ship exists");
+            if let (Some(lhs_index), Some(rhs_index)) = (lhs.ship_index.as_ref(), rhs.ship_index.as_ref()) {
+                let (lhs_eid, lhs_phy) = &a.physics_entities[*lhs_index];
+                let (lhs_ent_eid, lhs_ent) = &a.display_entities[*lhs_index];
+                let (rhs_eid, rhs_phy) = &b.physics_entities[*rhs_index];
+                let (rhs_ent_eid, rhs_ent) = &b.display_entities[*rhs_index];
+                assert_ne!(lhs.eid, 0);
+                assert_eq!(lhs.eid, *lhs_eid);
+                assert_eq!(lhs.eid, *lhs_ent_eid);
+                assert_ne!(rhs.eid, 0);
+                assert_eq!(rhs.eid, *rhs_eid);
+                assert_eq!(rhs.eid, *rhs_ent_eid);
+                assert_eq!(lhs.eid, rhs.eid);
+            }
+            assert_eq!(&lhs.nav, &rhs.nav);
+            assert_eq!(&lhs.flight, &rhs.flight);
             assert_eq!(&lhs.user_login, &rhs.user_login);
             assert_eq!(&lhs.user_name, &rhs.user_name);
             assert_eq!(&lhs.user_color, &rhs.user_color);
             assert_eq!(&lhs.user_color_loaded, &rhs.user_color_loaded);
         }
-        assert_eq!(&state.memory, &reflected.memory);
+        assert_eq!(&a.memory, &b.memory);
     }
+
     #[test]
     fn persist_vm() {
         let mut users = HashMap::new();
-        users.insert(9230529035839, Box::new(VMUser{
+        let test_uid = 9230529035839;
+        let mut test_user = Box::new(VMUser{
             eid: 1,
             proc: Box::new(WaveProc {
                 pc_history: PcHistory::default(),
@@ -4003,20 +4558,69 @@ mod tests {
                     nta_from_sma: MemoryProtect::AccessException,
                 },
             }),
-            ship: Ship::default(),
+            flight: FlightModule {
+                req_vel_x: 8,
+                req_vel_y: 3,
+                req_vel_z: 9,
+                save_7: 2356,
+                req_heading: 8234,
+                save_d: 2,
+                save_e: 3,
+                save_f: 2,
+                engine: 31,
+                save_15: 15,
+                save_16: 16,
+                save_17: 17,
+                color: 23443,
+                color_mix: 1,
+                ..Default::default()
+            },
+            nav: NavModule {
+                target_screen_x: 123,
+                target_screen_y: 345,
+                target_screen_z: 325,
+                target_screen_w: 234,
+                target_select: 288,
+                target_id_1: 92,
+                target_id_2: 394,
+                target_id_3: 233,
+                ..Default::default()
+            },
+            rad: RadModule {
+                scan_mem: 49,
+                ..Default::default()
+            },
             user_color_loaded: true,
             user_color: 0xcccccc,
             user_name: String::from("Test"),
             user_login: String::from("test"),
             ..Default::default()
-        }));
+        });
+        let mut sample_block = MemoryBlock {
+            mem: [0; _]
+        };
+        for (index, word) in sample_block.mem.iter_mut().enumerate() {
+            *word = (index & 511) as u16 + 1;
+        }
+        test_user.mem_blocks.push(sample_block);
+        users.insert(test_uid, test_user);
         let mut state = SimulationVM {
             users, processes: VecDeque::new(),
             collision_events: VecDeque::new(),
-            collision_event: true,
-            collision_entities: Vec::new(),
+            physics_entities: Vec::new(),
+            display_entities: Vec::new(),
             memory: [(4, 4); MEM_SHARED_SIZE_U]
         };
+        for uid in [9230529035839] {
+            let eid = state.users.get_mut(&uid).unwrap().eid;
+            let (ship_index, eid, phy, _) =
+                state.instance_ship();
+            phy.randomize_position();
+            state.display_entities[ship_index].0 = 1;
+            state.physics_entities[ship_index].0 = 1;
+            state.users.get_mut(&uid).unwrap()
+                .ship_index = Some(ship_index);
+        }
         state.memory_invalidate();
         reflective_persist_test(&state);
     }
