@@ -199,8 +199,38 @@ pub fn default_except_register() -> VMRegister {
     VMRegister{x:MEM_PRIV_IO_START + 0x08, y:0, z:0, w:0}
 }
 
+/// What a core did during one cycle while its [`PcHistory`] was enabled.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PcSample {
+    /// The program counter at the start of the cycle, before any fetch incremented it.
+    pub pc: u16,
+    /// The bank mapped at `bank1_select` at the start of the cycle.
+    pub bank: u16,
+    /// Whether this cycle fetched a new instruction from `pc`.
+    pub fetched: bool,
+    /// Address of the instruction being executed once the cycle finished.
+    pub ins_addr: u16,
+    /// Bank of the instruction being executed once the cycle finished.
+    pub ins_bank: u16,
+    /// The word fetched this cycle, or zero when nothing was fetched.
+    pub ins_word: u16,
+}
+
+/// Optional per-core record of every cycle run since the last [`SimulationVM::tick`] call.
+///
+/// Disabled by default. When enabled, `SimulationVM::tick` clears `samples` and each cycle
+/// the core runs appends one entry.
+#[derive(Debug, Default, PartialEq)]
+pub struct PcHistory {
+    pub enabled: bool,
+    pub samples: Vec<PcSample>,
+    fetched_word: Option<u16>,
+}
+
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 pub struct WaveProc {
+    #[serde(skip)]
+    pub pc_history: PcHistory,
     pub cval: [VMRegister; 8],
     pub reg: [VMRegister; 7],
     pub ins_ptr: VMRegister,
@@ -318,6 +348,7 @@ impl WaveProc {
                     x:MEM_SHARED_START, y:MEM_PRIV_NV_START,
                     z:MEM_PRIV_IO_START, w:MEM_PRIV_IO_START + 0x08},
             ],
+            pc_history: PcHistory::default(),
             lval: VMRegister::default(),
             rval: VMRegister::default(),
             core_id: (proc_id & 0xff) + 1,
@@ -547,6 +578,28 @@ impl WaveProc {
     }
 
     fn cycle(&mut self, ctx: &mut Cycle) -> Result<(), VMError> {
+        if !self.pc_history.enabled {
+            return self.cycle_inner(ctx);
+        }
+        let pc = self.ins_ptr.x;
+        let bank = self.bank1_select;
+        self.pc_history.fetched_word = None;
+        let result = self.cycle_inner(ctx);
+        if result.is_ok() {
+            let fetched_word = self.pc_history.fetched_word;
+            self.pc_history.samples.push(PcSample {
+                pc,
+                bank,
+                fetched: fetched_word.is_some(),
+                ins_addr: self.current_ins_addr,
+                ins_bank: self.current_ins_bank,
+                ins_word: fetched_word.unwrap_or(0),
+            });
+        }
+        result
+    }
+
+    fn cycle_inner(&mut self, ctx: &mut Cycle) -> Result<(), VMError> {
         if self.sleep_for > 0 {
             self.sleep_for -= 1;
             return Ok(())
@@ -748,6 +801,7 @@ impl WaveProc {
             return self.exception(VMError::Explosion);
         }
         let value = self.read_mem(ctx, addr);
+        self.pc_history.fetched_word = Some(value);
         self.current_ins_addr = addr;
         self.current_ins_bank = self.bank1_select;
         self.ins_ptr.inc_addr();
@@ -2321,6 +2375,8 @@ impl SimulationVM {
                 }
                 user.eid = eid;
             }
+            user.proc.pc_history.samples.clear();
+            user.agent.pc_history.samples.clear();
             if user.ident_time > 0 {
                 user.ident_time -= 1;
             }
@@ -3816,6 +3872,7 @@ mod tests {
         for (k, lhs) in state.users.iter() {
             let rhs = reflected.users.get(k).expect("user must exist after deserialization");
             let WaveProc {
+                pc_history: _,
                 cval,
                 reg,
                 ins_ptr,
@@ -3871,6 +3928,7 @@ mod tests {
         users.insert(9230529035839, Box::new(VMUser{
             eid: 1,
             proc: Box::new(WaveProc {
+                pc_history: PcHistory::default(),
                 cval: [VMRegister{x:342, y: 92, z: 1000, w: 32905}; 8],
                 reg: [VMRegister{x:2, y: 1, z: 3, w: 6}; 7],
                 lval: VMRegister{x:342, y: 92, z: 1000, w: 32905},
@@ -3908,6 +3966,7 @@ mod tests {
                 },
             }),
             agent: Box::new(WaveProc {
+                pc_history: PcHistory::default(),
                 cval: [VMRegister{x:342, y: 92, z: 1000, w: 32905}; 8],
                 reg: [VMRegister{x:2, y: 1, z: 3, w: 6}; 7],
                 lval: VMRegister{x:342, y: 92, z: 1000, w: 32905},
